@@ -321,7 +321,17 @@ class AiServicePool {
     throw err;
   }
 
-  async extractContractFile({ buffer, filePath, fileName, title, userId, documentId, requestId = "" }) {
+  async extractContractFile({
+    buffer,
+    filePath,
+    fileName,
+    title,
+    userId,
+    documentId,
+    requestId = "",
+    embed = true,
+    indexVector = true,
+  }) {
     const fileBuf = buffer || (await fs.promises.readFile(filePath));
     const ext = path.extname(fileName || filePath || "").toLowerCase();
     const resolvedName = fileName || path.basename(filePath || "contract.txt");
@@ -331,10 +341,10 @@ class AiServicePool {
       const form = new FormData();
       form.append("file", new Blob([fileBuf], { type: mime }), resolvedName);
       if (title) form.append("title", title);
-      form.append("embed", "true");
+      form.append("embed", embed ? "true" : "false");
       form.append("user_id", String(userId));
       form.append("document_id", String(documentId));
-      form.append("index_vector", "true");
+      form.append("index_vector", indexVector ? "true" : "false");
       return form;
     };
 

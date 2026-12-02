@@ -42,20 +42,20 @@ def _enrich_extraction_result(result: ExtractionResult, embed: bool) -> Extracti
 
 class ExtractionService:
     @staticmethod
-    async def extract_from_upload(
-        file: UploadFile,
+    def extract_from_bytes(
+        content: bytes,
+        filename: str,
         embed: bool = True,
         custom_name: Optional[str] = None,
     ) -> ExtractionResult:
-        if not file.filename:
+        if not filename:
             raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
 
-        display_name = custom_name or file.filename
+        display_name = custom_name or filename
         try:
-            content = await file.read()
-            validate_file_content(content, file.filename)
+            validate_file_content(content, filename)
 
-            extractor = get_extractor(file.filename)
+            extractor = get_extractor(filename)
             result = extractor.extract_from_bytes(content, display_name)
             return _enrich_extraction_result(result, embed=embed)
         except ValueError as err:
@@ -67,6 +67,23 @@ class ExtractionService:
                 status_code=500,
                 detail=f"Failed to extract document '{display_name}': {err}",
             )
+
+    @staticmethod
+    async def extract_from_upload(
+        file: UploadFile,
+        embed: bool = True,
+        custom_name: Optional[str] = None,
+    ) -> ExtractionResult:
+        if not file.filename:
+            raise HTTPException(status_code=400, detail="Uploaded file must have a filename.")
+
+        content = await file.read()
+        return ExtractionService.extract_from_bytes(
+            content,
+            file.filename,
+            embed=embed,
+            custom_name=custom_name,
+        )
 
     @staticmethod
     def extract_from_path(

@@ -33,6 +33,8 @@ const authLimiter = rateLimit({
   store: new HybridRateLimitStore("auth"),
   standardHeaders: true,
   legacyHeaders: false,
+  // Apply strict brute-force cap only to credential submission routes, not read-only /me, /sessions, /refresh, or /logout.
+  skip: (req) => req.method === "GET" || req.path === "/refresh" || req.path === "/logout",
   message: {
     code: "AUTH_RATE_LIMIT_EXCEEDED",
     message: "Too many authentication attempts. Please wait a few minutes and try again.",

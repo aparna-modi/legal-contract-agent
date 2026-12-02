@@ -2,8 +2,10 @@ import hashlib
 import math
 import os
 import re
+import threading
 import time
-from typing import List, Optional
+from collections import OrderedDict
+from typing import List, Optional, Tuple
 
 import httpx
 from dotenv import load_dotenv
@@ -136,6 +138,12 @@ class EmbeddingService:
         self._disabled_openai_keys: set[str] = set()
         self._model_cooldowns: dict[str, float] = {}
         self._genai_clients: dict[str, object] = {}
+        self._lock = threading.Lock()
+        self._query_cache: OrderedDict[Tuple[str, str], Tuple[List[float], bool]] = OrderedDict()
+        self._openai_client = httpx.Client(
+            timeout=15.0,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        )
         self._last_used_model: Optional[str] = None
         self.last_used_neural: bool = False
 
@@ -164,15 +172,16 @@ class EmbeddingService:
         return key
 
     def _get_genai_client(self, api_key: str):
-        if api_key not in self._genai_clients:
-            from google import genai
-            from google.genai import types
+        with self._lock:
+            if api_key not in self._genai_clients:
+                from google import genai
+                from google.genai import types
 
-            self._genai_clients[api_key] = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=20_000),
-            )
-        return self._genai_clients[api_key]
+                self._genai_clients[api_key] = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=20_000),
+                )
+            return self._genai_clients[api_key]
 
     def is_neural_provider(self) -> bool:
         return bool(self._active_gemini_key() or self._active_openai_key())
@@ -205,7 +214,7 @@ class EmbeddingService:
         except Exception:
             return None
 
-        batch_size = 50
+        batch_size = 100
         for model_id in self._model_candidates():
             if self._model_cooldowns.get(model_id, 0.0) > time.monotonic():
                 continue
@@ -293,22 +302,21 @@ class EmbeddingService:
             return None
 
         try:
-            with httpx.Client(timeout=15.0) as client:
-                resp = client.post(
-                    "https://api.openai.com/v1/embeddings",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json={
-                        "input": [t if t else " " for t in texts],
-                        "model": "text-embedding-3-small",
-                        "dimensions": self.dimension,
-                    },
-                )
-                if resp.status_code == 200:
-                    data = resp.json().get("data", [])
-                    if len(data) == len(texts):
-                        return [l2_normalize(item["embedding"]) for item in data]
-                if resp.status_code in (401, 403):
-                    self._disabled_openai_keys.add(api_key)
+            resp = self._openai_client.post(
+                "https://api.openai.com/v1/embeddings",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json={
+                    "input": [t if t else " " for t in texts],
+                    "model": "text-embedding-3-small",
+                    "dimensions": self.dimension,
+                },
+            )
+            if resp.status_code == 200:
+                data = resp.json().get("data", [])
+                if len(data) == len(texts):
+                    return [l2_normalize(item["embedding"]) for item in data]
+            if resp.status_code in (401, 403):
+                self._disabled_openai_keys.add(api_key)
         except Exception:
             pass
         return None
@@ -322,8 +330,28 @@ class EmbeddingService:
         return vectors[0] if vectors else [0.0] * self.dimension
 
     def embed_query(self, query: str) -> List[float]:
-        """Embed a user search query using asymmetric RETRIEVAL_QUERY task optimization."""
-        return self.embed_text(query, task_type="RETRIEVAL_QUERY")
+        """Embed a user search query using asymmetric RETRIEVAL_QUERY task optimization (with LRU cache)."""
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return [0.0] * self.dimension
+
+        provider_key = self.get_provider_name()
+        cache_key = (provider_key, cleaned.lower())
+        with self._lock:
+            cached = self._query_cache.get(cache_key)
+            if cached is not None:
+                self._query_cache.move_to_end(cache_key)
+                self.last_used_neural = cached[1]
+                return list(cached[0])
+
+        vec = self.embed_text(cleaned, task_type="RETRIEVAL_QUERY")
+        if any(x != 0.0 for x in vec):
+            with self._lock:
+                self._query_cache[cache_key] = (list(vec), self.last_used_neural)
+                self._query_cache.move_to_end(cache_key)
+                while len(self._query_cache) > 256:
+                    self._query_cache.popitem(last=False)
+        return vec
 
     def embed_batch(
         self,

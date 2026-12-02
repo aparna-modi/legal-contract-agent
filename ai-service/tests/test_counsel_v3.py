@@ -304,3 +304,114 @@ def test_playbook_new_v3_rules():
     assert data["summary"]["total"] == 4
     assert data["summary"]["failed"] >= 2
     assert data["summary"]["warned"] >= 2 or data["summary"]["failed"] >= 3
+
+
+def test_legal_notice_formatter_and_advocate_docx():
+    from services.case_strategy_service import format_legal_notice_text
+    from services.docx_export_service import build_legal_docx
+
+    collapsed = (
+        "WITHOUT PREJUDICE. BY REGISTERED POST A.D. & EMAIL. Date: December 02, 2026. "
+        "TO, KAVERI CLOUD SYSTEMS PRIVATE LIMITED, Bengaluru, Karnataka. "
+        "SUBJECT: LEGAL NOTICE FOR MATERIAL BREACH OF MSA DATED NOVEMBER 24, 2026. "
+        "Dear Sir/Madam, Under instructions from and on behalf of my client, AARAV FINTECH SOLUTIONS PRIVATE LIMITED, "
+        "I hereby serve you with this formal Legal Notice as follows: "
+        "1. That My Client and your entity entered into a Master Services Agreement on November 24, 2026. "
+        "2. That under Clause 10.1 and 10.2, your entity is bound by strict performance obligations. "
+        "3. That My Client hereby calls upon you to: (a) Immediately cure all identified breaches within 15 days; "
+        "(b) Provide full financial restitution; and (c) Provide written confirmation of compliance. "
+        "A copy of this Notice is retained in our office for record. Yours faithfully, [Advocate Name] Counsel for Aarav FinTech."
+    )
+    formatted = format_legal_notice_text(collapsed)
+    lines = [ln for ln in formatted.splitlines() if ln.strip()]
+    assert len(lines) >= 12
+    assert "BY REGISTERED POST A.D. & EMAIL" in formatted
+    assert "\n\nTO,\n" in formatted
+    assert "\n\nSUBJECT:" in formatted
+    assert "\n\n1. That My Client" in formatted
+    assert "\n\n2. That under Clause 10.1" in formatted
+    assert "\n(a) Immediately cure" in formatted
+    assert "\n(b) Provide full" in formatted
+    assert "\n\nYours faithfully,\n\n" in formatted
+
+    docx_bytes = build_legal_docx(
+        title="LEGAL DEMAND & CURE NOTICE",
+        full_text=collapsed,
+        document_kind="legal_notice",
+    )
+    assert docx_bytes[:2] == b"PK"
+    doc = DocxDocument(io.BytesIO(docx_bytes))
+    doc_text = "\n".join(p.text for p in doc.paragraphs)
+    assert "CHAMBERS OF ADVOCATE" in doc_text
+    assert "WITHOUT PREJUDICE" in doc_text
+    assert "TO," in doc_text
+
+
+def test_protective_manuscript_strips_stale_headers():
+    from services.protective_rewrite_service import clean_protective_manuscript
+
+    raw = (
+        "REF: MSA/2026/KCS-AFTS/REV-2.0 DATE: NOVEMBER 24, 2026\n"
+        "MASTER SERVICES AGREEMENT\n"
+        "Version 2.0 — Negotiated & Balanced Final Draft (Indian Law Compliant)\n"
+        "Negotiated Execution Draft · Compliant with Indian Contract Act, 1872\n\n"
+        "1. SCOPE OF SERVICES\n"
+        "1.1 Provider shall deliver all custom SaaS modules strictly per Schedule A.\n"
+        "Page 1 of 6\n"
+    )
+    cleaned = clean_protective_manuscript(raw, title="MASTER SERVICES AGREEMENT")
+    assert "REF: MSA/2026" not in cleaned
+    assert "Version 2.0" not in cleaned
+    assert "Negotiated Execution Draft" not in cleaned
+    assert "Page 1 of 6" not in cleaned
+    assert "1. SCOPE OF SERVICES" in cleaned
+
+
+def test_compare_accuracy_taxonomy_unilateral_indemnity_and_word_similarity(monkeypatch):
+    from services.analysis_service import analysis_service
+    from services.clause_service import assess_clause_risk, classify_clause
+
+    # 1. IT MSA clause referencing Schedule A & grace period must NOT be tagged Property Schedule & Conveyance
+    msa_scope = "2.1 Services and Schedule A. The Vendor shall deliver enterprise SaaS services per Schedule A with a 15-day grace period for UAT verification."
+    cat = classify_clause(msa_scope, "2. Scope of Services")
+    assert cat != "Property Schedule & Conveyance"
+
+    # 2. Broad unilateral Client indemnity covering Vendor's own negligence MUST be HIGH risk
+    v2_indemnity = (
+        "8.1 Reciprocal Fault-Based Indemnity & Defense Control. In accordance with Sections 124 and 125 of the "
+        "Indian Contract Act, 1872, each Party shall defend, indemnify, and hold harmless the other Party from "
+        "direct third-party claims, damages, and reasonable legal fees arising directly from gross negligence or willful misconduct."
+    )
+    v1_indemnity = (
+        "8.1 Broad Unilateral Client Indemnity. The Client shall unconditionally defend, indemnify, and hold harmless "
+        "the Vendor, its directors, affiliates, and subcontractors against any and all claims, regulatory penalties, "
+        "lawsuits, third-party claims, losses, damages, and full attorney's fees arising out of or relating to "
+        "(a) the Client's use of the Platform, (b) any data uploaded by Client users, (c) any alleged violation of RBI, "
+        "SEBI, or DPDP guidelines, or (d) any operational claim even where partially attributable to the Vendor's own negligence."
+    )
+    risk_v1, _ = assess_clause_risk(v1_indemnity, "Indemnity & Defense")
+    assert risk_v1 == "high"
+
+    # 3. Compare must repair stale stored category & risk, compute low lexical overlap, and mark riskier_in_b
+    monkeypatch.setattr(llm_client, "generate_structured", lambda **kwargs: None)
+    cmp_res = analysis_service.compare_contracts(
+        contract_a_title="Aarav Kaveri MSA V2 Negotiated Balanced Draft",
+        clauses_a=[
+            {"clause_type": "Indemnity & Defense", "text": v2_indemnity, "risk_level": "medium", "section_heading": "8. Indemnity"},
+            {"clause_type": "Property Schedule & Conveyance", "text": msa_scope, "risk_level": "low", "section_heading": "2. Scope"},
+        ],
+        contract_b_title="Aarav Kaveri MSA V1 Initial Vendor Draft",
+        clauses_b=[
+            {"clause_type": "Indemnity & Defense", "text": v1_indemnity, "risk_level": "medium", "section_heading": "8. Indemnity"},
+            {"clause_type": "Property Schedule & Conveyance", "text": msa_scope + " Additional fees apply.", "risk_level": "low", "section_heading": "2. Scope"},
+        ],
+    )
+    assert len(cmp_res["modified"]) >= 1
+    indem = next(m for m in cmp_res["modified"] if m["clause_type"] == "Indemnity & Defense")
+    assert indem["risk_b"] == "high"
+    assert indem["risk_impact"] == "riskier_in_b"
+    assert indem["word_similarity"] < 0.45
+    assert indem["change_magnitude"] in ("Major Rewrite", "Substantial Revision")
+    assert "negligence" in indem["plain_english_diff"].lower() or "one-sided" in indem["plain_english_diff"].lower()
+    assert all(m["clause_type"] != "Property Schedule & Conveyance" for m in cmp_res["modified"])
+

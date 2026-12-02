@@ -88,9 +88,17 @@ class HybridRateLimitStore {
     const fullKey = `lca:${this.prefix}:${key}`;
     if (redisClient && redisReady) {
       try {
-        const count = await redisClient.incr(fullKey);
-        if (count === 1) await redisClient.pexpire(fullKey, this.windowMs);
-        const pttl = await redisClient.pttl(fullKey);
+        const res = await redisClient
+          .pipeline()
+          .incr(fullKey)
+          .pttl(fullKey)
+          .exec();
+        const count = Number(res?.[0]?.[1] || 1);
+        let pttl = Number(res?.[1]?.[1] ?? -1);
+        if (count === 1 || pttl < 0) {
+          await redisClient.pexpire(fullKey, this.windowMs).catch(() => {});
+          pttl = this.windowMs;
+        }
         return { totalHits: count, resetTime: new Date(Date.now() + (pttl > 0 ? pttl : this.windowMs)) };
       } catch (err) {
         console.warn("Redis rate-limit fallback to memory:", err.message);

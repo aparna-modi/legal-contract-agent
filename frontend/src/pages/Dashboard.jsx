@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { AnimatePresence, motion } from "framer-motion";
 import { contractsApi } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import ConfirmDialog from "../components/ConfirmDialog";
-import ContractDrawer from "../components/ContractDrawer";
-import LibrarySearchModal from "../components/LibrarySearchModal";
 import {
   ArrowRightIcon, CompareIcon, FileTextIcon, MessageIcon, PenToolIcon, PlusIcon,
   RefreshIcon, ScaleIcon, SearchIcon, ShieldAlertIcon, TrashIcon, XIcon,
 } from "../components/Icons";
 import { AnimatedNumber, FadePanel, PageReveal, StaggerContainer, StaggerItem } from "../components/Motion";
 import { SPRING_SNAPPY } from "../components/motionTokens";
+
+const ContractDrawer = lazy(() => import("../components/ContractDrawer"));
+const LibrarySearchModal = lazy(() => import("../components/LibrarySearchModal"));
 
 const QUICK_QUERIES = [
   "Termination notice period",
@@ -202,15 +203,13 @@ export default function Dashboard() {
   const loadWorkspace = useCallback(async () => {
     if (!token) return;
     setLoading(true);
+    // Load vector stats in the background so Workspace table never blocks on AI/vector telemetry.
+    contractsApi.vectorStats(token).then((s) => s && setVectorStats(s)).catch(() => {});
     try {
-      const [listData, statsData] = await Promise.all([
-        contractsApi.list(token),
-        contractsApi.vectorStats(token).catch(() => null),
-      ]);
+      const listData = await contractsApi.list(token);
       const docs = listData.contracts || [];
       setContracts(docs);
       setError(null);
-      if (statsData) setVectorStats(statsData);
       setActiveContract((prev) => (prev ? docs.find((d) => d._id === prev._id) || prev : null));
     } catch (err) {
       setError(err.message);
@@ -222,11 +221,17 @@ export default function Dashboard() {
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
-    Promise.all([contractsApi.list(token), contractsApi.vectorStats(token).catch(() => null)])
-      .then(([listData, statsData]) => {
+    contractsApi
+      .vectorStats(token)
+      .then((statsData) => {
+        if (!cancelled && statsData) setVectorStats(statsData);
+      })
+      .catch(() => {});
+    contractsApi
+      .list(token)
+      .then((listData) => {
         if (cancelled) return;
         setContracts(listData.contracts || []);
-        if (statsData) setVectorStats(statsData);
         setError(null);
       })
       .catch((err) => { if (!cancelled) setError(err.message); })
@@ -666,32 +671,34 @@ export default function Dashboard() {
         )}
       </section>
 
-      <AnimatePresence>
-        {activeContract && (
-          <ContractDrawer
-            key={`${activeContract._id}-${drawerTab}`}
-            contract={activeContract}
-            initialTab={drawerTab}
-            token={token}
-            onClose={() => setActiveContract(null)}
-            onContractUpdated={(updatedDoc) => {
-              setActiveContract(updatedDoc);
-              setContracts((prev) => prev.map((c) => (c._id === updatedDoc._id ? updatedDoc : c)));
-              contractsApi.vectorStats(token).then(setVectorStats).catch(() => {});
-            }}
-          />
-        )}
-      </AnimatePresence>
-      <AnimatePresence>
-        {searchModal.open && (
-          <LibrarySearchModal
-            key={searchModal.query}
-            initialQuery={searchModal.query}
-            token={token}
-            onClose={() => setSearchModal({ open: false, query: "" })}
-          />
-        )}
-      </AnimatePresence>
+      <Suspense fallback={null}>
+        <AnimatePresence>
+          {activeContract && (
+            <ContractDrawer
+              key={`${activeContract._id}-${drawerTab}`}
+              contract={activeContract}
+              initialTab={drawerTab}
+              token={token}
+              onClose={() => setActiveContract(null)}
+              onContractUpdated={(updatedDoc) => {
+                setActiveContract(updatedDoc);
+                setContracts((prev) => prev.map((c) => (c._id === updatedDoc._id ? updatedDoc : c)));
+                contractsApi.vectorStats(token).then(setVectorStats).catch(() => {});
+              }}
+            />
+          )}
+        </AnimatePresence>
+        <AnimatePresence>
+          {searchModal.open && (
+            <LibrarySearchModal
+              key={searchModal.query}
+              initialQuery={searchModal.query}
+              token={token}
+              onClose={() => setSearchModal({ open: false, query: "" })}
+            />
+          )}
+        </AnimatePresence>
+      </Suspense>
       <ConfirmDialog
         open={Boolean(deleteTarget)}
         title="Delete contract?"

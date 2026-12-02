@@ -1,9 +1,11 @@
 import logging
 import os
+import threading
 import time
 import uuid
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from collections import OrderedDict
+from typing import Any, Dict, List, Optional, Tuple
 
 import chromadb
 import httpx
@@ -12,6 +14,9 @@ from chromadb.config import Settings
 from services.embedding_service import embedding_service
 
 logger = logging.getLogger(__name__)
+DOC_CHUNKS_CACHE_TTL_SECONDS = 20.0
+DOC_CHUNKS_CACHE_MAX_ITEMS = 64
+COUNT_CACHE_TTL_SECONDS = 15.0
 
 
 class BaseVectorStore(ABC):
@@ -34,6 +39,14 @@ class BaseVectorStore(ABC):
         document_id: str,
         limit: int = 200,
     ) -> List[Dict[str, Any]]: ...
+
+    def get_user_chunks(
+        self,
+        user_id: str,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        """Return indexed chunks across all documents owned by a single user (for hybrid library search)."""
+        return []
 
     @abstractmethod
     def delete_by_document(self, user_id: str, document_id: str) -> int: ...
@@ -238,6 +251,32 @@ class ChromaVectorStore(BaseVectorStore):
         items.sort(key=_chunk_sort_key)
         return items
 
+    def get_user_chunks(
+        self,
+        user_id: str,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        if not user_id or self.collection.count() == 0:
+            return []
+        res = self.collection.get(
+            where={"user_id": str(user_id)},
+            include=["documents", "metadatas"],
+            limit=limit,
+        )
+        ids = res.get("ids") or []
+        docs = res.get("documents") or []
+        metas = res.get("metadatas") or []
+        items = [
+            _hit_dict(
+                vid,
+                docs[i] if i < len(docs) else "",
+                0.0,
+                metas[i] if i < len(metas) else {},
+            )
+            for i, vid in enumerate(ids)
+        ]
+        return items
+
     def delete_by_document(self, user_id: str, document_id: str) -> int:
         if not user_id or not document_id:
             return 0
@@ -286,28 +325,56 @@ class QdrantVectorStore(BaseVectorStore):
             "Content-Type": "application/json",
             **({"api-key": api_key} if api_key else {}),
         }
+        self._client = httpx.Client(
+            headers=self.headers,
+            timeout=15.0,
+            limits=httpx.Limits(max_connections=24, max_keepalive_connections=12, keepalive_expiry=60.0),
+        )
+        self._cache_lock = threading.Lock()
+        self._doc_chunks_cache: OrderedDict[Tuple[str, str, int], Tuple[float, List[Dict[str, Any]]]] = OrderedDict()
+        self._count_cache: Dict[str, Tuple[float, int]] = {}
         self._ensure_collection()
 
-    def _ensure_collection(self) -> None:
-        with httpx.Client(timeout=10.0) as client:
-            exists = client.get(
-                f"{self.base_url}/collections/{self.collection_name}",
-                headers=self.headers,
-            ).status_code == 200
-            if not exists:
-                client.put(
-                    f"{self.base_url}/collections/{self.collection_name}",
-                    headers=self.headers,
-                    json={"vectors": {"size": self.dimension, "distance": "Cosine"}},
-                ).raise_for_status()
+    def _invalidate_cache(self, user_id: Optional[str] = None, document_id: Optional[str] = None) -> None:
+        with self._cache_lock:
+            self._count_cache.pop("__total__", None)
+            if user_id:
+                self._count_cache.pop(str(user_id), None)
+            else:
+                self._count_cache.clear()
+            if user_id and document_id:
+                keys = [
+                    k for k in self._doc_chunks_cache
+                    if k[0] == str(user_id) and k[1] in (str(document_id), "__ALL__")
+                ]
+                for k in keys:
+                    self._doc_chunks_cache.pop(k, None)
+            elif user_id:
+                keys = [k for k in self._doc_chunks_cache if k[0] == str(user_id)]
+                for k in keys:
+                    self._doc_chunks_cache.pop(k, None)
+            else:
+                self._doc_chunks_cache.clear()
 
-            # Always ensure tenant filter indexes exist (required by Qdrant Cloud for filtered search).
-            for field in ("user_id", "document_id"):
-                client.put(
-                    f"{self.base_url}/collections/{self.collection_name}/index?wait=true",
-                    headers=self.headers,
-                    json={"field_name": field, "field_schema": "keyword"},
-                )
+    def _ensure_collection(self) -> None:
+        exists = self._client.get(
+            f"{self.base_url}/collections/{self.collection_name}",
+            timeout=10.0,
+        ).status_code == 200
+        if not exists:
+            self._client.put(
+                f"{self.base_url}/collections/{self.collection_name}",
+                json={"vectors": {"size": self.dimension, "distance": "Cosine"}},
+                timeout=10.0,
+            ).raise_for_status()
+
+        # Always ensure tenant filter indexes exist (required by Qdrant Cloud for filtered search).
+        for field in ("user_id", "document_id"):
+            self._client.put(
+                f"{self.base_url}/collections/{self.collection_name}/index?wait=true",
+                json={"field_name": field, "field_schema": "keyword"},
+                timeout=10.0,
+            )
 
     def _request_with_retry(
         self,
@@ -321,20 +388,19 @@ class QdrantVectorStore(BaseVectorStore):
         last_exc: Optional[Exception] = None
         for attempt in range(2):
             try:
-                with httpx.Client(timeout=timeout) as client:
-                    resp = client.request(method, url, headers=self.headers, json=json)
+                resp = self._client.request(method, url, json=json, timeout=timeout)
                 if resp.status_code == 404 and attempt == 0 and f"/collections/{self.collection_name}" in path:
                     self._ensure_collection()
                     continue
                 if resp.status_code in (429, 502, 503, 504) and attempt == 0:
-                    time.sleep(0.6)
+                    time.sleep(0.4)
                     continue
                 resp.raise_for_status()
                 return resp
             except httpx.HTTPError as exc:
                 last_exc = exc
                 if attempt == 0:
-                    time.sleep(0.6)
+                    time.sleep(0.4)
                     continue
                 raise
         if last_exc:
@@ -364,6 +430,7 @@ class QdrantVectorStore(BaseVectorStore):
             json={"points": points},
             timeout=25.0,
         )
+        self._invalidate_cache(user_id=user_id, document_id=document_id)
         return len(points)
 
     def search(
@@ -405,6 +472,14 @@ class QdrantVectorStore(BaseVectorStore):
     ) -> List[Dict[str, Any]]:
         if not user_id or not document_id:
             return []
+        cache_key = (str(user_id), str(document_id), int(limit))
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._doc_chunks_cache.get(cache_key)
+            if cached and cached[0] > now:
+                self._doc_chunks_cache.move_to_end(cache_key)
+                return [dict(item) for item in cached[1]]
+
         must = [
             {"key": "user_id", "match": {"value": str(user_id)}},
             {"key": "document_id", "match": {"value": str(document_id)}},
@@ -427,6 +502,67 @@ class QdrantVectorStore(BaseVectorStore):
             for p in points
         ]
         items.sort(key=_chunk_sort_key)
+        if items:
+            with self._cache_lock:
+                self._doc_chunks_cache[cache_key] = (now + DOC_CHUNKS_CACHE_TTL_SECONDS, [dict(x) for x in items])
+                self._doc_chunks_cache.move_to_end(cache_key)
+                while len(self._doc_chunks_cache) > DOC_CHUNKS_CACHE_MAX_ITEMS:
+                    self._doc_chunks_cache.popitem(last=False)
+        return items
+
+    def get_user_chunks(
+        self,
+        user_id: str,
+        limit: int = 500,
+    ) -> List[Dict[str, Any]]:
+        if not user_id:
+            return []
+        cache_key = (str(user_id), "__ALL__", int(limit))
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._doc_chunks_cache.get(cache_key)
+            if cached and cached[0] > now:
+                self._doc_chunks_cache.move_to_end(cache_key)
+                return [dict(item) for item in cached[1]]
+
+        must = [{"key": "user_id", "match": {"value": str(user_id)}}]
+        items: List[Dict[str, Any]] = []
+        next_offset: Any = None
+        remaining = max(1, int(limit))
+        while remaining > 0:
+            batch_limit = min(200, remaining)
+            body: Dict[str, Any] = {
+                "filter": {"must": must},
+                "limit": batch_limit,
+                "with_payload": True,
+                "with_vector": False,
+            }
+            if next_offset is not None:
+                body["offset"] = next_offset
+            resp = self._request_with_retry(
+                "POST",
+                f"/collections/{self.collection_name}/points/scroll",
+                json=body,
+                timeout=15.0,
+            )
+            result = resp.json().get("result") or {}
+            points = result.get("points") or []
+            if not points:
+                break
+            for p in points:
+                payload = p.get("payload") or {}
+                items.append(_hit_dict(str(p.get("id", "")), payload.get("text", ""), 0.0, payload))
+            remaining -= len(points)
+            next_offset = result.get("next_page_offset")
+            if next_offset is None:
+                break
+
+        if items:
+            with self._cache_lock:
+                self._doc_chunks_cache[cache_key] = (now + DOC_CHUNKS_CACHE_TTL_SECONDS, [dict(x) for x in items])
+                self._doc_chunks_cache.move_to_end(cache_key)
+                while len(self._doc_chunks_cache) > DOC_CHUNKS_CACHE_MAX_ITEMS:
+                    self._doc_chunks_cache.popitem(last=False)
         return items
 
     def _count_filter(self, must: Optional[List[Dict[str, Any]]] = None) -> int:
@@ -454,18 +590,35 @@ class QdrantVectorStore(BaseVectorStore):
     def delete_by_document(self, user_id: str, document_id: str) -> int:
         if not user_id or not document_id:
             return 0
-        return self._delete_filter([
+        deleted = self._delete_filter([
             {"key": "user_id", "match": {"value": str(user_id)}},
             {"key": "document_id", "match": {"value": str(document_id)}},
         ])
+        self._invalidate_cache(user_id=user_id, document_id=document_id)
+        return deleted
 
     def delete_by_user(self, user_id: str) -> int:
-        return self._delete_filter([{"key": "user_id", "match": {"value": str(user_id)}}]) if user_id else 0
+        if not user_id:
+            return 0
+        deleted = self._delete_filter([{"key": "user_id", "match": {"value": str(user_id)}}])
+        self._invalidate_cache(user_id=user_id)
+        return deleted
 
     def count(self, user_id: Optional[str] = None) -> int:
-        if user_id:
-            return self._count_filter([{"key": "user_id", "match": {"value": str(user_id)}}])
-        return self._count_filter()
+        cache_key = str(user_id) if user_id else "__total__"
+        now = time.monotonic()
+        with self._cache_lock:
+            cached = self._count_cache.get(cache_key)
+            if cached and cached[0] > now:
+                return cached[1]
+        val = (
+            self._count_filter([{"key": "user_id", "match": {"value": str(user_id)}}])
+            if user_id
+            else self._count_filter()
+        )
+        with self._cache_lock:
+            self._count_cache[cache_key] = (now + COUNT_CACHE_TTL_SECONDS, val)
+        return val
 
     def stats(self) -> Dict[str, Any]:
         return {

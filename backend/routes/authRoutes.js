@@ -6,7 +6,7 @@ const mongoose = require("mongoose");
 const User = require("../models/User");
 const RefreshToken = require("../models/RefreshToken");
 const PasswordResetToken = require("../models/PasswordResetToken");
-const { protect } = require("../middleware/authMiddleware");
+const { protect, invalidateAuthUserCache } = require("../middleware/authMiddleware");
 const { aiClient } = require("../utils/aiClient");
 const { recordAudit } = require("../utils/audit");
 const { sendPasswordResetEmail } = require("../utils/mailer");
@@ -206,6 +206,7 @@ router.post("/logout-all", protect, async (req, res) => {
       User.findByIdAndUpdate(req.user._id, { $inc: { tokenVersion: 1 } }),
       RefreshToken.updateMany({ user: req.user._id, revokedAt: null }, { $set: { revokedAt: new Date() } }),
     ]);
+    await invalidateAuthUserCache(req.user._id);
     clearRefreshCookie(res);
     recordAudit(req, { action: "logout_all", resourceType: "auth", resourceId: req.user._id, summary: "Revoked all active sessions across all devices" });
     res.json({ message: "All active sessions have been revoked." });
@@ -243,7 +244,8 @@ router.patch("/profile", protect, async (req, res) => {
       if (clean.length > 120) return res.status(400).json({ message: "Workspace name cannot exceed 120 characters." });
       updates.organization = clean || "Personal Workspace";
     }
-    const updated = await User.findByIdAndUpdate(req.user._id, { $set: updates }, { new: true }).select("-password");
+    const updated = await User.findByIdAndUpdate(req.user._id, { $set: updates }, { returnDocument: "after" }).select("-password");
+    await invalidateAuthUserCache(req.user._id);
     recordAudit(req, { action: "profile_updated", resourceType: "auth", resourceId: req.user._id, summary: "Updated profile and workspace metadata" });
     res.json({ message: "Profile updated.", user: updated.toSafeProfile() });
   } catch (err) {
@@ -269,6 +271,7 @@ router.post("/change-password", protect, async (req, res) => {
     user.tokenVersion = (user.tokenVersion || 0) + 1;
     user.passwordChangedAt = new Date();
     await user.save();
+    await invalidateAuthUserCache(user._id);
 
     await RefreshToken.updateMany({ user: user._id, revokedAt: null }, { $set: { revokedAt: new Date() } });
     const { accessToken } = await issueSession(req, res, user);
@@ -314,7 +317,7 @@ router.delete("/sessions/:sessionId", protect, async (req, res) => {
     const session = await RefreshToken.findOneAndUpdate(
       { _id: sessionId, user: req.user._id, revokedAt: null },
       { $set: { revokedAt: new Date() } },
-      { new: true }
+      { returnDocument: "after" }
     );
     if (!session) return res.status(404).json({ message: "Active session not found." });
 
@@ -378,6 +381,7 @@ router.post("/reset-password", async (req, res) => {
     user.lockUntil = null;
     user.passwordChangedAt = new Date();
     await user.save();
+    await invalidateAuthUserCache(user._id);
 
     record.usedAt = new Date();
     await record.save();

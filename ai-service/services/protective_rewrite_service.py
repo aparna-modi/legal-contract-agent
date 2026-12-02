@@ -12,8 +12,39 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from services.clause_service import detect_missing_clauses, summarize_risk_profile
+from services.drafting_service import _normalize_draft_text
 from services.llm_client import llm_client
 from services.loophole_service import compute_scorecard, loophole_service
+
+_STALE_HEADER_RE = re.compile(
+    r"^(?:REF\s*:\s*\S+.*|"
+    r"Version\s+\d+(?:\.\d+)?\s*[—–\-].*|"
+    r"(?:Negotiated|Initial|Balanced|Vendor|Final)\s+(?:Execution\s+|Balanced\s+)?Draft\b.*|"
+    r"Page\s+\d+\s+of\s+\d+\s*$|"
+    r"CONFIDENTIAL\s*[·|]\s*DRAFT\s*$)",
+    re.I,
+)
+
+
+def clean_protective_manuscript(raw_text: str, title: str, party_hint: str = "") -> str:
+    """Strip stale PDF version/REF banners and normalize into formal paginated lawyer structure."""
+    lines = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").splitlines()
+    cleaned: List[str] = []
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        # Strip stale source metadata banners from the opening lines & page footers anywhere
+        if idx < 12 and _STALE_HEADER_RE.match(s):
+            continue
+        if re.match(r"^Page\s+\d+\s+of\s+\d+$", s, re.I):
+            continue
+        cleaned.append(ln)
+    body = "\n".join(cleaned).strip()
+    return _normalize_draft_text(
+        body,
+        title=title or "PROTECTED COMMERCIAL AGREEMENT",
+        party_a=party_hint,
+        ensure_preamble=False,
+    )
 
 LEGAL_DISCLAIMER = (
     "Protective contract redraft prepared for counsel-review and counter-proposal use only. "
@@ -42,10 +73,15 @@ PROTECTIVE_REWRITE_SYSTEM_PROMPT = (
     "For Indian contracts, do NOT insert void post-termination non-competes (Indian Contract Act Sec. 27) — instead use "
     "enforceable confidentiality, trade-secret injunctions, and targeted non-solicitation; frame liquidated damages as a "
     "genuine pre-estimate of loss (Sec. 74); ensure clear exclusive jurisdiction and valid arbitration mechanics.\n"
-    "5. OUTPUT QUALITY & FULL COMPLETENESS: Produce the COMPLETE, unabridged, execution-ready agreement covering EVERY "
-    "article, section, commercial term, schedule, and signature block from <existing_contract> — NEVER summarize, abridge, "
-    "omit sections, or return a short outline. Format with formal Articles, hierarchical sub-clauses (1.1, 1.2, (a), (b)), "
-    "defined terms, schedules, and signature blocks — indistinguishable from senior law-firm work product."
+    "5. OUTPUT QUALITY, FORMAL LAWYER PRESENTATION & FULL COMPLETENESS: Produce the COMPLETE, unabridged, execution-ready "
+    "agreement covering EVERY article, section, commercial term, schedule, and signature block from <existing_contract> — "
+    "NEVER summarize, abridge, omit sections, or return a short outline. Begin cleanly with the uppercase AGREEMENT TITLE "
+    "(DO NOT copy stale source PDF metadata lines like 'REF: ...', 'Version 2.0 — Negotiated & Balanced Final Draft', "
+    "'Initial Vendor Draft', or 'Page X of Y'), followed by formal Parties Preamble, RECITALS (WHEREAS / NOW, THEREFORE), "
+    "numbered UPPERCASE Articles separated by blank lines (\\n\\n), hierarchical sub-clauses (1.1, 1.2, (a), (b)), "
+    "Markdown Schedule tables, and formal IN WITNESS WHEREOF two-party & witness signature blocks. NEVER use raw Markdown "
+    "stars (**bold**) or hash headings (##). Write `executive_summary`, `what_was_hurting_you`, and `how_this_protects_you` "
+    "in plain, easy-to-understand everyday English."
 )
 
 
@@ -53,14 +89,14 @@ class ClauseTransformationItem(BaseModel):
     clause_type: str = Field(description="Category or section title of the rewritten clause.")
     original_excerpt: str = Field(description="Short verbatim snippet of the original clause that exposed the user.")
     rewritten_clause: str = Field(description="Complete rewritten clause wording protecting the user.")
-    what_was_hurting_you: str = Field(description="1-2 sentence explanation of how the original clause harmed the user.")
-    how_this_protects_you: str = Field(description="1-2 sentence explanation of the exact legal/commercial shield gained.")
+    what_was_hurting_you: str = Field(description="1-2 sentence explanation in simple everyday English of how the original wording put the user at risk.")
+    how_this_protects_you: str = Field(description="1-2 sentence explanation in simple everyday English of how the new wording keeps the user safe.")
     statutory_anchor: str = Field(default="", description="Relevant governing statute ensuring enforceability.")
 
 
 class ProtectiveRewriteSchema(BaseModel):
     title: str = Field(description="Formal title of the user-protected redraft.")
-    executive_summary: str = Field(description="2-3 sentence senior counsel brief summarizing how risk was shifted away from the user.")
+    executive_summary: str = Field(description="2-3 sentence easy-to-understand plain-English summary of how risk was shifted away from the user.")
     rewritten_full_text: str = Field(description="Complete, cleanly numbered, execution-ready rewritten agreement text.")
     clause_transformations: List[ClauseTransformationItem] = Field(
         default_factory=list,
@@ -237,7 +273,11 @@ class ProtectiveRewriteService:
     ) -> Dict[str, Any]:
         role_key = user_role if user_role in ROLE_PROFILES else "client_buyer"
         profile = ROLE_PROFILES[role_key]
-        represented_label = f"{user_party} ({profile['label']})" if user_party.strip() else profile["label"]
+        clean_party = user_party.strip()
+        if clean_party:
+            represented_label = clean_party if "(" in clean_party and ")" in clean_party else f"{clean_party} ({profile['label']})"
+        else:
+            represented_label = profile["label"]
 
         # Baseline before-rewrite metrics
         missing_before = detect_missing_clauses(classified_clauses, full_text=full_text)
@@ -284,8 +324,8 @@ class ProtectiveRewriteService:
             prompt=prompt,
             schema=ProtectiveRewriteSchema,
             system_instruction=PROTECTIVE_REWRITE_SYSTEM_PROMPT,
-            max_output_tokens=16000,
-            timeout=82.0,
+            max_output_tokens=9000,
+            timeout=50.0,
             tier="strong",
         )
 
@@ -293,7 +333,12 @@ class ProtectiveRewriteService:
         min_full_len = max(400, min(5500, int(orig_len * 0.48)))
 
         if res and len(res.rewritten_full_text.strip()) >= min_full_len:
-            rewritten = res.rewritten_full_text.strip()
+            resolved_title = (res.title or f"{document_name} — Protected Counter-Proposal").strip()
+            rewritten = clean_protective_manuscript(
+                res.rewritten_full_text,
+                title=resolved_title,
+                party_hint=user_party,
+            )
             det_after = loophole_service._run_deterministic_scan(rewritten, [])[0]
             after_loophole_score = max(72, min(98, 100 - len(det_after) * 5))
             user_prot_after = max(scorecard_before["user_favorability"] + 18, 91 if aggressiveness == "maximum_user_only" else 84)
@@ -302,7 +347,7 @@ class ProtectiveRewriteService:
             health_after = min(97, max(scorecard_before["overall_health"] + 15, round(0.35 * (100 - risk_after) + 0.25 * after_loophole_score + 0.25 * user_prot_after + 0.15 * 94)))
 
             return {
-                "title": (res.title or f"{document_name} — User-Protected Redraft").strip(),
+                "title": resolved_title,
                 "represented_party": represented_label,
                 "user_role": role_key,
                 "aggressiveness": aggressiveness,
@@ -348,7 +393,11 @@ class ProtectiveRewriteService:
                 if orig and repl and len(orig) >= 24 and orig in merged_text:
                     merged_text = merged_text.replace(orig, repl, 1)
                 applied_llm.append(t.model_dump())
-            fallback["rewritten_full_text"] = merged_text
+            fallback["rewritten_full_text"] = clean_protective_manuscript(
+                merged_text,
+                title=fallback["title"],
+                party_hint=user_party,
+            )
             fallback["clause_transformations"] = applied_llm
             if res.executive_summary and res.executive_summary.strip():
                 fallback["executive_summary"] = res.executive_summary.strip()
@@ -458,6 +507,12 @@ class ProtectiveRewriteService:
         prot_after = min(94, max(82, scorecard_before["user_favorability"] + 24))
         health_after = min(94, max(80, scorecard_before["overall_health"] + 20))
 
+        cleaned_rewritten = clean_protective_manuscript(
+            rewritten,
+            title=f"{document_name} — Protected Counter-Proposal ({profile['label']})",
+            party_hint=represented_label,
+        )
+
         return {
             "title": f"{document_name} — Protected Counter-Proposal ({profile['label']})",
             "represented_party": represented_label,
@@ -469,7 +524,7 @@ class ProtectiveRewriteService:
                 f"{len(transformations)} adverse provision(s) and injecting {len(inserted_names)} role-specific "
                 f"protective covenant(s) while preserving enforceability under {jurisdiction}."
             ),
-            "rewritten_full_text": rewritten.strip(),
+            "rewritten_full_text": cleaned_rewritten,
             "clause_transformations": transformations or [{
                 "clause_type": "Protective Addenda",
                 "original_excerpt": "Missing role-specific safeguards in original agreement.",

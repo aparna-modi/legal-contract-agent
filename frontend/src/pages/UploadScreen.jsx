@@ -124,18 +124,18 @@ export default function UploadScreen() {
       if (autoAnalyze && doc?._id) {
         setStep(3);
         setStageMessage("Queueing clause extraction, loophole audit, and statutory mapping...");
-        let asyncHandled = false;
+        let jobId = null;
         try {
           const queued = await contractsApi.extractAsync(token, doc._id);
-          const jobId = queued?.jobId || queued?.job?.id;
-          if (jobId) {
-            asyncHandled = true;
-            await pollExtractionJob(jobId);
-          }
+          jobId = queued?.jobId || queued?.job?.id || null;
         } catch {
-          // Fall back to synchronous extraction if async worker queue is unavailable
+          // Fall back to synchronous extraction only if enqueueing the async worker fails
+          jobId = null;
         }
-        if (!asyncHandled) {
+        if (jobId) {
+          // Surface real extraction job failures directly instead of swallowing them silently
+          await pollExtractionJob(jobId);
+        } else {
           setStageMessage("Running full clause extraction and risk audit...");
           await contractsApi.extract(token, doc._id);
           setStep(4);

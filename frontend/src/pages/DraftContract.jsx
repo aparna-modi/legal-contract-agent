@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import { baselinesApi, clauseBankApi, contractsApi } from "../api/client";
 import { useAuth } from "../context/AuthContext";
 import BaselineStudioPanel from "../components/BaselineStudioPanel";
 import DraftHardeningPanel from "../components/DraftHardeningPanel";
+import LegalDocumentPaper from "../components/LegalDocumentPaper";
+import { openFormattedLegalPrint } from "../utils/legalDocumentFormat";
 import {
   AlertTriangleIcon, BookmarkIcon, CheckCircleIcon, CheckIcon, CopyIcon, DownloadIcon,
   FileTextIcon, HistoryIcon, LayersIcon, MicIcon, PenToolIcon, PrinterIcon, ScaleIcon,
   SendIcon, ShieldAlertIcon, ShieldCheckIcon,
 } from "../components/Icons";
-import { ExpandableSection, PageReveal } from "../components/Motion";
+import { PageReveal } from "../components/Motion";
 import { EASE_EDITORIAL, SPRING_SNAPPY } from "../components/motionTokens";
 
 const FALLBACK_TEMPLATES = [
@@ -65,24 +67,6 @@ function downloadMarkdownFile(filename, content) {
   URL.revokeObjectURL(url);
 }
 
-function printManuscript(title, text) {
-  const esc = (v) => String(v || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-  const win = window.open("", "_blank", "width=880,height=780");
-  if (!win) return;
-  win.document.open();
-  win.document.write(`<!doctype html><html><head><meta charset="utf-8"/><title>${esc(title)}</title>
-  <style>body{font-family:Georgia,serif;color:#14181f;max-width:760px;margin:40px auto;padding:0 28px;line-height:1.72;font-size:13px}
-  h1{font-size:21px;text-align:center;text-transform:uppercase;border-bottom:1.5px solid #182230;padding-bottom:10px;margin-bottom:20px}
-  pre{font-family:Georgia,serif;white-space:pre-wrap;word-break:break-word;margin:0}
-  .note{font-family:system-ui,sans-serif;font-size:11px;color:#5c6473;border-top:1px solid #e4e1d8;margin-top:28px;padding-top:10px}</style></head>
-  <body><h1>${esc(title)}</h1><pre>${esc(text)}</pre>
-  <p class="note">Contract drafting work product prepared for review and counsel sign-off prior to execution.</p>
-  </body></html>`);
-  win.document.close();
-  win.focus();
-  setTimeout(() => win.print(), 250);
-}
-
 function simpleLineDiff(prevText = "", currText = "") {
   const prevLines = new Set(String(prevText).split("\n").map((l) => l.trim()).filter(Boolean));
   const currLines = String(currText).split("\n");
@@ -99,7 +83,9 @@ export default function DraftContract() {
 
   const [studioMode, setStudioMode] = useState("draft"); // "draft" | "harden" | "baselines"
   const [templates, setTemplates] = useState(FALLBACK_TEMPLATES);
+  const [templateCategory, setTemplateCategory] = useState("All");
   const [selectedType, setSelectedType] = useState("msa");
+  const [detailTab, setDetailTab] = useState("annotations"); // "annotations" | "placeholders" | "notes" | "revisions"
   const [stance, setStance] = useState("protect_user_only");
   const [representingParty, setRepresentingParty] = useState("party_a");
   const [templateDetails, setTemplateDetails] = useState({});
@@ -381,8 +367,27 @@ export default function DraftContract() {
     }
   };
 
+  const templateCategories = useMemo(
+    () => ["All", ...Array.from(new Set(templates.map((t) => t.category).filter(Boolean)))],
+    [templates]
+  );
+
+  const visibleTemplates = useMemo(
+    () => (templateCategory === "All" ? templates : templates.filter((t) => t.category === templateCategory)),
+    [templates, templateCategory]
+  );
+
   const activeTemplate = templates.find((t) => t.id === selectedType) || templates[0];
   const prevVersionText = versions.length >= 2 ? versions[versions.length - 2].text : "";
+  const availableDetailTabs = useMemo(() => {
+    const tabs = [];
+    if (draft?.counsel_annotations?.length) tabs.push("annotations");
+    if (detectedPlaceholders.length) tabs.push("placeholders");
+    if (draft?.negotiation_notes?.length || draft?.placeholders_to_confirm?.length) tabs.push("notes");
+    if (revisionLog.length) tabs.push("revisions");
+    return tabs;
+  }, [draft, detectedPlaceholders, revisionLog]);
+  const activeDetailTab = availableDetailTabs.includes(detailTab) ? detailTab : (availableDetailTabs[0] || "annotations");
 
   return (
     <PageReveal className="workspace-page">
@@ -450,8 +455,24 @@ export default function DraftContract() {
               <span className="mono-caption">{templates.length} practice templates</span>
             </div>
 
+            <div className="template-category-bar" role="tablist" aria-label="Filter templates by practice area">
+              {templateCategories.map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={templateCategory === cat}
+                  className={`template-cat-pill ${templateCategory === cat ? "active" : ""}`}
+                  onClick={() => setTemplateCategory(cat)}
+                  disabled={generating}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+
             <div className="template-grid" role="radiogroup" aria-label="Contract template">
-              {templates.map((tpl) => {
+              {visibleTemplates.map((tpl) => {
                 const selected = tpl.id === selectedType;
                 return (
                   <button
@@ -468,13 +489,19 @@ export default function DraftContract() {
                     )}
                     <div className="template-card-head">
                       <strong>{tpl.label}</strong>
-                      <span className="mono-tag">{tpl.category || tpl.id.toUpperCase()}</span>
                     </div>
-                    <p>{tpl.description}</p>
+                    <span className="mono-tag">{tpl.category || tpl.id.toUpperCase()}</span>
                   </button>
                 );
               })}
             </div>
+
+            {activeTemplate && (
+              <div className="template-active-summary">
+                <strong>{activeTemplate.label}</strong>
+                <span>{activeTemplate.description}</span>
+              </div>
+            )}
 
             <div className="draft-divider" />
             <span className="section-eyebrow">2. Client Representation &amp; Posture</span>
@@ -676,8 +703,20 @@ export default function DraftContract() {
                       <button type="button" className="btn btn-secondary btn-sm" onClick={handleExportDocx} disabled={exportingDocx}>
                         <DownloadIcon size={14} /> {exportingDocx ? "..." : ".docx"}
                       </button>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => printManuscript(draft.title, draft.full_text)}>
-                        <PrinterIcon size={14} /> PDF
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          openFormattedLegalPrint({
+                            title: draft.title || activeTemplate?.label || "Commercial Agreement",
+                            subtitle: stance === "protect_user_only" ? "Protective Counsel Draft" : "Official Execution Draft",
+                            jurisdiction: draft.jurisdiction || form.jurisdiction,
+                            text: draft.full_text,
+                            kind: "contract",
+                          })
+                        }
+                      >
+                        <PrinterIcon size={14} /> Print / PDF
                       </button>
                       <button type="button" className="btn btn-secondary btn-sm" onClick={handleDownloadMd}>.md</button>
                       <button type="button" className="btn btn-secondary btn-sm" onClick={handleSaveAsBaseline} disabled={savingBaseline} title="Save as Firm Baseline (4b)">
@@ -717,17 +756,6 @@ export default function DraftContract() {
                   )}
 
                   <div className="paper-canvas-body">
-                    <div className="paper-document-header">
-                      <span className="section-eyebrow">Execution Manuscript · {draft.jurisdiction}</span>
-                      <h2 className="paper-document-title">{draft.title}</h2>
-                    </div>
-
-                    {draft.sections_included?.length > 0 && (
-                      <div className="section-pills-row">
-                        {draft.sections_included.map((sec, i) => <span key={i} className="mono-tag">{sec}</span>)}
-                      </div>
-                    )}
-
                     {editMode ? (
                       <textarea
                         className="paper-manuscript paper-manuscript-editor"
@@ -745,7 +773,19 @@ export default function DraftContract() {
                         ))}
                       </div>
                     ) : (
-                      <pre className="paper-manuscript">{draft.full_text}</pre>
+                      <LegalDocumentPaper
+                        title={draft.title || activeTemplate?.label || "Commercial Agreement"}
+                        subtitle={
+                          stance === "protect_user_only"
+                            ? "Protective Counsel Execution Draft"
+                            : stance === "user_favorable"
+                              ? "User-Favorable Commercial Draft"
+                              : "Balanced Execution Draft"
+                        }
+                        jurisdiction={draft.jurisdiction || form.jurisdiction}
+                        text={draft.full_text}
+                        kind="contract"
+                      />
                     )}
                   </div>
 
@@ -777,93 +817,131 @@ export default function DraftContract() {
                   </div>
                 </div>
 
-                {draft.counsel_annotations?.length > 0 && (
+                {availableDetailTabs.length > 0 && (
                   <section className="surface-card settings-card">
-                    <span className="section-eyebrow"><ScaleIcon size={13} /> Counsel&apos;s Clause Annotations</span>
-                    <div className="clause-list" style={{ marginTop: 8 }}>
-                      {draft.counsel_annotations.map((ann, idx) => (
-                        <div key={idx} className="brief-card">
-                          <div className="section-head-row">
-                            <strong>{ann.section}</strong>
-                            {ann.statutory_hook && <span className="law-ref-pill">{ann.statutory_hook}</span>}
-                          </div>
-                          <p className="clause-explanation-text" style={{ marginTop: 4 }}>{ann.why_drafted_this_way}</p>
-                          {ann.expected_pushback && (
-                            <p className="muted-caption" style={{ marginTop: 4 }}><strong>Expected Pushback:</strong> {ann.expected_pushback}</p>
-                          )}
-                        </div>
-                      ))}
+                    <div className="draft-detail-tabs" role="tablist" aria-label="Draft companion tools">
+                      {draft.counsel_annotations?.length > 0 && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDetailTab === "annotations"}
+                          className={`template-cat-pill ${activeDetailTab === "annotations" ? "active" : ""}`}
+                          onClick={() => setDetailTab("annotations")}
+                        >
+                          <ScaleIcon size={12} /> Counsel Clause Notes ({draft.counsel_annotations.length})
+                        </button>
+                      )}
+                      {detectedPlaceholders.length > 0 && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDetailTab === "placeholders"}
+                          className={`template-cat-pill ${activeDetailTab === "placeholders" ? "active" : ""}`}
+                          onClick={() => setDetailTab("placeholders")}
+                        >
+                          Quick-Fill Placeholders ({detectedPlaceholders.length})
+                        </button>
+                      )}
+                      {(draft.negotiation_notes?.length > 0 || draft.placeholders_to_confirm?.length > 0) && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDetailTab === "notes"}
+                          className={`template-cat-pill ${activeDetailTab === "notes" ? "active" : ""}`}
+                          onClick={() => setDetailTab("notes")}
+                        >
+                          Negotiation &amp; Pre-Sign Checklist
+                        </button>
+                      )}
+                      {revisionLog.length > 0 && (
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeDetailTab === "revisions"}
+                          className={`template-cat-pill ${activeDetailTab === "revisions" ? "active" : ""}`}
+                          onClick={() => setDetailTab("revisions")}
+                        >
+                          Revision Trail ({revisionLog.length})
+                        </button>
+                      )}
                     </div>
-                  </section>
-                )}
 
-                <AnimatePresence>
-                  {revisionLog.length > 0 && (
-                    <ExpandableSection>
-                      <section className="surface-card settings-card">
-                        <span className="section-eyebrow">Revision Audit Trail</span>
-                        <div className="session-list">
-                          {revisionLog.map((rev, idx) => (
-                            <div key={idx} className="brief-card">
-                              <span className="brief-card-label">&ldquo;{rev.instruction}&rdquo;</span>
-                              <ul className="clean-list">
-                                {rev.changes.map((ch, cIdx) => <li key={cIdx}>{ch}</li>)}
-                              </ul>
+                    {activeDetailTab === "annotations" && draft.counsel_annotations?.length > 0 && (
+                      <div className="clause-list">
+                        {draft.counsel_annotations.map((ann, idx) => (
+                          <div key={idx} className="brief-card">
+                            <div className="section-head-row">
+                              <strong>{ann.section}</strong>
+                              {ann.statutory_hook && <span className="law-ref-pill">{ann.statutory_hook}</span>}
+                            </div>
+                            <p className="clause-explanation-text" style={{ marginTop: 4 }}>{ann.why_drafted_this_way}</p>
+                            {ann.expected_pushback && (
+                              <p className="muted-caption" style={{ marginTop: 4 }}><strong>Expected Pushback:</strong> {ann.expected_pushback}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {activeDetailTab === "placeholders" && detectedPlaceholders.length > 0 && (
+                      <div>
+                        <div className="section-head-row" style={{ marginBottom: 10 }}>
+                          <p className="muted-caption">Fill in bracketed values once to update every occurrence across all pages.</p>
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={applyPlaceholders} disabled={!Object.values(placeholderValues).some((v) => v.trim())}>
+                            Apply Across Manuscript
+                          </button>
+                        </div>
+                        <div className="draft-two-col">
+                          {detectedPlaceholders.map((ph) => (
+                            <div key={ph} className="field">
+                              <label className="mono-caption">{ph}</label>
+                              <input
+                                type="text"
+                                className="text-input input-sm"
+                                placeholder={`Enter value for ${ph}`}
+                                value={placeholderValues[ph] || ""}
+                                onChange={(e) => setPlaceholderValues((prev) => ({ ...prev, [ph]: e.target.value }))}
+                              />
                             </div>
                           ))}
                         </div>
-                      </section>
-                    </ExpandableSection>
-                  )}
-                </AnimatePresence>
-
-                {detectedPlaceholders.length > 0 && (
-                  <section className="surface-card settings-card">
-                    <div className="section-head-row">
-                      <div>
-                        <span className="section-eyebrow">Unassigned Parameter Quick-Fill ({detectedPlaceholders.length})</span>
-                        <p className="muted-caption">Populate bracketed fields across every occurrence in the manuscript.</p>
                       </div>
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={applyPlaceholders} disabled={!Object.values(placeholderValues).some((v) => v.trim())}>
-                        Apply Across Manuscript
-                      </button>
-                    </div>
-                    <div className="draft-two-col">
-                      {detectedPlaceholders.map((ph) => (
-                        <div key={ph} className="field">
-                          <label className="mono-caption">{ph}</label>
-                          <input
-                            type="text"
-                            className="text-input input-sm"
-                            placeholder={`Enter value for ${ph}`}
-                            value={placeholderValues[ph] || ""}
-                            onChange={(e) => setPlaceholderValues((prev) => ({ ...prev, [ph]: e.target.value }))}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  </section>
-                )}
+                    )}
 
-                {(draft.negotiation_notes?.length > 0 || draft.placeholders_to_confirm?.length > 0) && (
-                  <div className="draft-notes-grid">
-                    {draft.negotiation_notes?.length > 0 && (
-                      <section className="surface-card settings-card">
-                        <span className="section-eyebrow">Pre-Circulation Negotiation Notes</span>
-                        <ul className="clean-list">
-                          {draft.negotiation_notes.map((note, idx) => <li key={idx}>{note}</li>)}
-                        </ul>
-                      </section>
+                    {activeDetailTab === "notes" && (draft.negotiation_notes?.length > 0 || draft.placeholders_to_confirm?.length > 0) && (
+                      <div className="draft-notes-grid">
+                        {draft.negotiation_notes?.length > 0 && (
+                          <div className="brief-card">
+                            <span className="section-eyebrow">Pre-Circulation Negotiation Notes</span>
+                            <ul className="clean-list" style={{ marginTop: 6 }}>
+                              {draft.negotiation_notes.map((note, idx) => <li key={idx}>{note}</li>)}
+                            </ul>
+                          </div>
+                        )}
+                        {draft.placeholders_to_confirm?.length > 0 && (
+                          <div className="brief-card">
+                            <span className="section-eyebrow"><AlertTriangleIcon size={13} /> Items to Confirm Before Execution</span>
+                            <ul className="clean-list" style={{ marginTop: 6 }}>
+                              {draft.placeholders_to_confirm.map((item, idx) => <li key={idx}>{item}</li>)}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
                     )}
-                    {draft.placeholders_to_confirm?.length > 0 && (
-                      <section className="surface-card settings-card">
-                        <span className="section-eyebrow"><AlertTriangleIcon size={13} /> Items to Confirm Before Execution</span>
-                        <ul className="clean-list">
-                          {draft.placeholders_to_confirm.map((item, idx) => <li key={idx}>{item}</li>)}
-                        </ul>
-                      </section>
+
+                    {activeDetailTab === "revisions" && revisionLog.length > 0 && (
+                      <div className="session-list">
+                        {revisionLog.map((rev, idx) => (
+                          <div key={idx} className="brief-card">
+                            <span className="brief-card-label">&ldquo;{rev.instruction}&rdquo;</span>
+                            <ul className="clean-list">
+                              {rev.changes.map((ch, cIdx) => <li key={cIdx}>{ch}</li>)}
+                            </ul>
+                          </div>
+                        ))}
+                      </div>
                     )}
-                  </div>
+                  </section>
                 )}
 
                 <p className="legal-disclaimer">

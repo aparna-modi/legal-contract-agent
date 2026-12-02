@@ -4,7 +4,7 @@ const mongoose = require("mongoose");
 
 const Organization = require("../models/Organization");
 const User = require("../models/User");
-const { protect } = require("../middleware/authMiddleware");
+const { protect, invalidateAuthUserCache } = require("../middleware/authMiddleware");
 const { recordAudit } = require("../utils/audit");
 const { sendTeamInviteEmail } = require("../utils/mailer");
 const { isValidEmail } = require("../utils/security");
@@ -28,6 +28,7 @@ async function ensureOrg(user) {
     members: [{ user: user._id, role: "admin", joinedAt: new Date() }],
   });
   await User.findByIdAndUpdate(user._id, { $set: { organizationId: org._id, organization: org.name, role: "admin" } });
+  await invalidateAuthUserCache(user._id);
   user.organizationId = org._id;
   user.role = "admin";
   return org;
@@ -109,6 +110,7 @@ router.post("/join", protect, async (req, res) => {
       await org.save();
     }
     await User.findByIdAndUpdate(req.user._id, { $set: { organizationId: org._id, organization: org.name } });
+    await invalidateAuthUserCache(req.user._id);
     res.json({ message: `Joined workspace "${org.name}".`, organizationId: org._id, organizationName: org.name });
   } catch (err) {
     console.error("Team join error:", err.message);
@@ -133,6 +135,7 @@ router.patch("/members/:userId/role", protect, async (req, res) => {
     member.role = role;
     await org.save();
     await User.findByIdAndUpdate(userId, { $set: { role } });
+    await invalidateAuthUserCache(userId);
     recordAudit(req, { action: "team_role_updated", resourceType: "organization", resourceId: org._id, summary: `Updated member ${userId} role to ${role.toUpperCase()}` });
     res.json({ message: "Member role updated.", role });
   } catch (err) {
@@ -153,6 +156,7 @@ router.delete("/members/:userId", protect, async (req, res) => {
     org.members = org.members.filter((m) => String(m.user) !== String(userId));
     await org.save();
     await User.findByIdAndUpdate(userId, { $set: { organizationId: null, organization: "Personal Workspace" } });
+    await invalidateAuthUserCache(userId);
     res.json({ message: "Member removed from workspace." });
   } catch (err) {
     console.error("Remove member error:", err.message);

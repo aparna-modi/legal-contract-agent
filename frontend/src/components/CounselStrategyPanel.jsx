@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { contractsApi } from "../api/client";
 import { AlertTriangleIcon, CheckCircleIcon, CheckIcon, CopyIcon, DownloadIcon, GavelIcon, MailIcon, MicIcon, ScaleIcon } from "./Icons";
+import LegalDocumentPaper from "./LegalDocumentPaper";
 
 const DISPUTE_PRESETS = [
   "Counterparty collected advance payment and failed to perform or deliver on schedule",
@@ -345,13 +346,24 @@ export default function CounselStrategyPanel({ contract, token }) {
                 </button>
               </div>
             </div>
-            <pre className="paper-manuscript" style={{ marginTop: 8, maxHeight: 380, overflow: "auto" }}>
-              {legalNotice.notice_text}
-            </pre>
+            <div style={{ marginTop: 12 }}>
+              <LegalDocumentPaper
+                title={legalNotice.notice_type || "FORMAL LEGAL NOTICE"}
+                subtitle={legalNotice.subject || ""}
+                jurisdiction={contract.keyFacts?.governingLaw || "India"}
+                text={legalNotice.notice_text}
+                kind="legal_notice"
+                compact
+                showPrintButton
+              />
+            </div>
             {legalNotice.service_instructions?.length > 0 && (
-              <ul className="clean-list" style={{ marginTop: 8 }}>
-                {legalNotice.service_instructions.map((s, idx) => <li key={idx}>{s}</li>)}
-              </ul>
+              <div className="brief-card" style={{ marginTop: 12 }}>
+                <span className="brief-card-label">Service &amp; Proof-of-Delivery Instructions</span>
+                <ul className="clean-list" style={{ marginTop: 6 }}>
+                  {legalNotice.service_instructions.map((s, idx) => <li key={idx}>{s}</li>)}
+                </ul>
+              </div>
             )}
           </div>
         )}

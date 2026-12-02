@@ -4,13 +4,14 @@ import { AnimatePresence, MotionConfig, motion } from "framer-motion";
 import { useAuth } from "./context/AuthContext";
 import { systemApi } from "./api/client";
 import ErrorBoundary from "./components/ErrorBoundary";
-import LibrarySearchModal from "./components/LibrarySearchModal";
 import ThemeToggle from "./components/ThemeToggle";
 import { BrandMark, LogOutIcon, MenuIcon, SearchIcon, XIcon } from "./components/Icons";
 import { EASE_EDITORIAL, SPRING_SNAPPY } from "./components/motionTokens";
 import Dashboard from "./pages/Dashboard";
 import Login from "./pages/Login";
 import Register from "./pages/Register";
+
+const LibrarySearchModal = lazy(() => import("./components/LibrarySearchModal"));
 
 const UploadScreen = lazy(() => import("./pages/UploadScreen"));
 const DraftContract = lazy(() => import("./pages/DraftContract"));
@@ -274,11 +275,13 @@ export default function App() {
             </div>
           </footer>
 
-          <AnimatePresence>
-            {searchOpen && isAuthenticated && (
-              <LibrarySearchModal initialQuery="" token={token} onClose={() => setSearchOpen(false)} />
-            )}
-          </AnimatePresence>
+          <Suspense fallback={null}>
+            <AnimatePresence>
+              {searchOpen && isAuthenticated && (
+                <LibrarySearchModal initialQuery="" token={token} onClose={() => setSearchOpen(false)} />
+              )}
+            </AnimatePresence>
+          </Suspense>
         </div>
       </ErrorBoundary>
     </MotionConfig>

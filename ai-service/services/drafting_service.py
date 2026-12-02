@@ -48,7 +48,11 @@ DRAFTING_SYSTEM_PROMPT = (
     "7. DRAFTING POSTURE FIDELITY: Strictly honor the requested Drafting Stance ('protect_user_only' aggressively shields "
     "the represented party while keeping every clause valid and enforceable under governing law — never inserting void "
     "Section 27 Indian Contract Act post-termination non-competes; 'user_favorable' gives strong negotiable protection; "
-    "'balanced' writes symmetrical market-standard terms)."
+    "'balanced' writes symmetrical market-standard terms).\n"
+    "8. FORMATTING & EXPLANATION CLARITY: NEVER put raw Markdown stars (**bold**) or hash headers (##) inside `full_text` "
+    "(only standard Markdown pipe tables inside Schedules). Separate every Article, Recital, Sub-clause, Schedule, and "
+    "Signature block with clean line breaks. Write `counsel_annotations` (`why_drafted_this_way`, `expected_pushback`) and "
+    "`negotiation_notes` in clear, easy-to-understand everyday English so non-lawyers immediately understand why each protection matters."
 )
 
 REVISION_SYSTEM_PROMPT = (
@@ -286,18 +290,54 @@ def _normalize_draft_text(
 ) -> str:
     """Ensure clean paragraph/section spacing, preamble party anchor, and signature block."""
     text = (raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    if "\\n" in text and text.count("\n") < 3:
+    if "\\n" in text and text.count("\n") < 4:
         text = text.replace("\\n", "\n")
 
-    if text.count("\n") < 4:
+    # Strip accidental Markdown headings (#) and bold (**text**) outside Markdown pipe tables
+    cleaned_lines: List[str] = []
+    for ln in text.splitlines():
+        s = ln.strip()
+        if s.startswith("|") and s.endswith("|"):
+            cleaned_lines.append(ln.rstrip())
+            continue
+        ln = re.sub(r"^\s*#{1,4}\s*", "", ln)
+        ln = re.sub(r"\*\*([^*]+)\*\*", r"\1", ln)
+        cleaned_lines.append(ln.rstrip())
+    text = "\n".join(cleaned_lines)
+
+    # Split glued uppercase title from "THIS ... AGREEMENT is made/entered into" on opening line
+    text = re.sub(
+        r"^([A-Z][A-Z0-9\s,&/\-()]{6,100}?)\.?\s+(THIS\s+(?:[A-Z][A-Za-z\s]+)?AGREEMENT\b)",
+        r"\1\n\n\2",
+        text,
+    )
+    text = re.sub(r"^RECITALS\s*:$", "RECITALS", text, flags=re.MULTILINE)
+
+    # Always break glued major structural markers onto their own paragraphs
+    if text.count("\n") < 8:
+        text = re.sub(r"(?<!\n)\s+(RECITALS\b|WHEREAS,\s|NOW,\s+THEREFORE\b)", r"\n\n\1", text)
+        text = re.sub(r"(?<!\n)\s+((?:ARTICLE|SCHEDULE|ANNEXURE)\s+[A-Z0-9IVX]+)", r"\n\n\1", text)
         text = re.sub(r"(?<!\n)\s+(\d{1,2}\.\s+[A-Z][A-Z &/\-]{2,})", r"\n\n\1", text)
         text = re.sub(r"(?<!\n)\s+(IN WITNESS WHEREOF\b)", r"\n\n\1", text)
 
+    # Ensure blank line before uppercase Article/Section headings and Schedule headings
     text = re.sub(
-        r"^(\d{1,2}\.\s+[A-Z][A-Z0-9 &/\-]{1,58}?)\s+([A-Z][a-z])",
+        r"(?<!\n)\n((?:ARTICLE|SCHEDULE|ANNEXURE|PROTECTIVE ADDENDUM)\s+[A-Z0-9IVX]+|\d{1,2}\.\s+[A-Z][A-Z0-9\s,&/\-()]{2,}|RECITALS|IN WITNESS WHEREOF\b)",
+        r"\n\n\1",
+        text,
+    )
+    # Put glued body text on next line after uppercase Article heading (e.g., "2. SCOPE OF SERVICES 2.1 ..." or "2. SCOPE The Parties...")
+    text = re.sub(
+        r"^(\d{1,2}\.\s+[A-Z][A-Z0-9 &/\-()]{1,65}?)[ \t]+(\d{1,2}\.\d+\s+|[A-Z][a-z])",
         r"\1\n\2",
         text,
         flags=re.MULTILINE,
+    )
+    # Split glued sub-clauses like "...date. 2.2 Acceptance." onto separate lines
+    text = re.sub(
+        r"(?<=[\.\;])[ \t]+(\d{1,2}\.\d+(?:\.\d+)?\s+[A-Z])",
+        r"\n\1",
+        text,
     )
     text = re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -312,7 +352,7 @@ def _normalize_draft_text(
             (party_a and party_a.strip().lower() not in text.lower())
             or (party_b and party_b.strip().lower() not in text.lower())
         )
-        if starts_with_section or (missing_parties and "entered into" not in first_chunk.lower()):
+        if starts_with_section or (missing_parties and "entered into" not in first_chunk.lower() and "by and between" not in first_chunk.lower()):
             preamble = (
                 f"{title.upper()}\n\n"
                 f'This {title} ("Agreement") is entered into effective {eff_clean} ("Effective Date") by and between:\n'
@@ -657,8 +697,8 @@ class ContractDraftingService:
             prompt=prompt,
             schema=ContractDraftSchema,
             system_instruction=DRAFTING_SYSTEM_PROMPT,
-            max_output_tokens=12000,
-            timeout=78.0,
+            max_output_tokens=8000,
+            timeout=50.0,
             tier="strong",
         )
 
@@ -752,8 +792,8 @@ class ContractDraftingService:
             prompt=prompt,
             schema=DraftRevisionSchema,
             system_instruction=REVISION_SYSTEM_PROMPT,
-            max_output_tokens=11500,
-            timeout=70.0,
+            max_output_tokens=8000,
+            timeout=45.0,
             tier="strong",
         )
         if structured and len(structured.full_text.strip()) >= 120:
@@ -838,8 +878,8 @@ class ContractDraftingService:
                 prompt=prompt,
                 schema=BaselineStandardizeSchema,
                 system_instruction=BASELINE_STANDARDIZE_SYSTEM_PROMPT,
-                max_output_tokens=16000,
-                timeout=75.0,
+                max_output_tokens=9000,
+                timeout=50.0,
                 tier="strong",
             )
         min_std_len = max(150, int(len(clean_text) * 0.70))

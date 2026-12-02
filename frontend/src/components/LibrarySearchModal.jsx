@@ -5,6 +5,15 @@ import FormattedText from "./FormattedText";
 import { AlertTriangleIcon, CheckCircleIcon, SearchIcon, XIcon } from "./Icons";
 import { EASE_EDITORIAL } from "./motionTokens";
 
+const QUICK_SEARCH_TOPICS = [
+  "Limitation of liability cap",
+  "Termination notice period",
+  "Payment terms & late fees",
+  "Confidentiality obligations",
+  "Intellectual property ownership",
+  "Governing law & arbitration",
+];
+
 export default function LibrarySearchModal({ initialQuery, token, onClose }) {
   const [query, setQuery] = useState(initialQuery || "");
   const [loading, setLoading] = useState(Boolean(initialQuery && token));
@@ -82,9 +91,9 @@ export default function LibrarySearchModal({ initialQuery, token, onClose }) {
       >
         <div className="search-modal-head">
           <div>
-            <h2>Library Semantic Search</h2>
+            <h2>Library Search</h2>
             <p className="muted-caption">
-              Query clauses across every analyzed agreement in your workspace
+              Ask a question or search any topic across all your analyzed contracts in plain English
             </p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close">
@@ -106,7 +115,7 @@ export default function LibrarySearchModal({ initialQuery, token, onClose }) {
               className="text-input"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search obligations, notice periods, indemnity caps..."
+              placeholder="e.g., Limitation of liability cap, termination notice, payment deadlines..."
               autoFocus
             />
           </div>
@@ -119,82 +128,114 @@ export default function LibrarySearchModal({ initialQuery, token, onClose }) {
           {loading && (
             <div className="state-box">
               <div className="spinner" />
-              <p>Searching indexed passages across your contracts...</p>
+              <p>Searching across your contracts and preparing a plain-English answer...</p>
             </div>
           )}
 
           {error && <div className="alert alert-error">{error}</div>}
 
-          {!loading && response && (
-            <div className="qa-result-stack">
-              {response.insufficient_information ? (
-                <div className="qa-refusal-box">
-                  <div className="qa-refusal-head">
-                    <AlertTriangleIcon size={15} />
-                    <strong>No strong matches across your library</strong>
-                  </div>
-                  <p>{response.answer || response.message}</p>
-                </div>
-              ) : (
-                <div className="qa-answer-box">
-                  <div className="qa-answer-top">
-                    <span className="qa-answer-label">
-                      <CheckCircleIcon size={14} />
-                      Synthesized Finding
-                    </span>
-                    {response.confidence && (
-                      <span className={`confidence-pill conf-${response.confidence.toLowerCase()}`}>
-                        {response.confidence} CONFIDENCE
-                      </span>
-                    )}
-                  </div>
-                  <FormattedText text={response.answer} />
-                  {response.indian_law_refs?.length > 0 && (
-                    <div className="law-ref-stack">
-                      <span className="law-ref-badge">Applicable Indian Law</span>
-                      <div className="citation-row">
-                        {response.indian_law_refs.map((law, idx) => (
-                          <span key={idx} className="law-ref-pill">{law}</span>
-                        ))}
-                      </div>
+          {!loading && !response && !error && (
+            <div className="followup-row">
+              <span className="chip-prefix">Popular searches</span>
+              <div className="prompt-chips">
+                {QUICK_SEARCH_TOPICS.map((topic) => (
+                  <button key={topic} type="button" className="chip-btn" onClick={() => runSearch(topic)}>
+                    {topic}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {!loading && response && (() => {
+            const visibleResults = response.insufficient_information
+              ? []
+              : (response.results || []).filter((item) => (item.score ?? 1) >= 0.15);
+
+            return (
+              <div className="qa-result-stack">
+                {response.insufficient_information ? (
+                  <div className="qa-refusal-box">
+                    <div className="qa-refusal-head">
+                      <AlertTriangleIcon size={15} />
+                      <strong>No matching clauses found across your library</strong>
                     </div>
-                  )}
-                  {response.suggested_followups?.length > 0 && (
-                    <div className="followup-row">
-                      <span className="chip-prefix">Related queries</span>
+                    <p>{response.answer || response.message}</p>
+                    <div className="followup-row" style={{ marginTop: "0.75rem" }}>
+                      <span className="chip-prefix">Try searching</span>
                       <div className="prompt-chips">
-                        {response.suggested_followups.map((fq, idx) => (
-                          <button key={idx} type="button" className="chip-btn" onClick={() => runSearch(fq)}>
-                            {fq}
+                        {QUICK_SEARCH_TOPICS.slice(0, 4).map((topic) => (
+                          <button key={topic} type="button" className="chip-btn" onClick={() => runSearch(topic)}>
+                            {topic}
                           </button>
                         ))}
                       </div>
                     </div>
-                  )}
-                </div>
-              )}
-
-              {response.results && response.results.length > 0 && (
-                <div className="evidence-list">
-                  {response.results.map((item, idx) => (
-                    <div key={item.chunk_id || idx} className="evidence-card">
-                      <div className="evidence-meta">
-                        <span className="evidence-doc-name">{item.contractTitle}</span>
-                        <span className="citation-inline">
-                          {item.citation || `Page ${item.page_number}, ${item.section}`}
+                  </div>
+                ) : (
+                  <div className="qa-answer-box">
+                    <div className="qa-answer-top">
+                      <span className="qa-answer-label">
+                        <CheckCircleIcon size={14} />
+                        Plain-English Answer
+                      </span>
+                      {response.confidence && (
+                        <span className={`confidence-pill conf-${response.confidence.toLowerCase()}`}>
+                          {response.confidence} CONFIDENCE
                         </span>
-                        <span className="mono-caption">
-                          {Math.round((item.score || 0) * 100)}% match
-                        </span>
-                      </div>
-                      <p className="evidence-text">{item.text}</p>
+                      )}
                     </div>
-                  ))}
-                </div>
-              )}
-              <p className="legal-disclaimer">Cross-document search grounded strictly in your uploaded contract library. Verify source clauses prior to execution.</p>
-            </div>
-          )}
+                    <FormattedText text={response.answer} />
+                    {response.indian_law_refs?.length > 0 && (
+                      <div className="law-ref-stack">
+                        <span className="law-ref-badge">Relevant Indian Law</span>
+                        <div className="citation-row">
+                          {response.indian_law_refs.map((law, idx) => (
+                            <span key={idx} className="law-ref-pill">{law}</span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    {response.suggested_followups?.length > 0 && (
+                      <div className="followup-row">
+                        <span className="chip-prefix">Ask next</span>
+                        <div className="prompt-chips">
+                          {response.suggested_followups.map((fq, idx) => (
+                            <button key={idx} type="button" className="chip-btn" onClick={() => runSearch(fq)}>
+                              {fq}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {visibleResults.length > 0 && (
+                  <div className="evidence-list">
+                    <span className="muted-caption">
+                      Matching Clauses from Your Contracts ({visibleResults.length})
+                    </span>
+                    {visibleResults.map((item, idx) => (
+                      <div key={`${item.document_id || "doc"}_${item.chunk_id || idx}`} className="evidence-card">
+                        <div className="evidence-meta">
+                          <span className="evidence-doc-name">{item.contractTitle}</span>
+                          <span className="citation-inline">
+                            {item.citation || `Page ${item.page_number}, ${item.section}`}
+                          </span>
+                          <span className="mono-caption">
+                            {Math.round((item.score || 0) * 100)}% match
+                          </span>
+                        </div>
+                        <p className="evidence-text">{item.text}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                <p className="legal-disclaimer">Plain-English summary grounded directly in your uploaded contracts. Always review the original wording before signing.</p>
+              </div>
+            );
+          })()}
         </div>
       </motion.div>
     </motion.div>

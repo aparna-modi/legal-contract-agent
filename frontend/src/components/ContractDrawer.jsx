@@ -1426,7 +1426,7 @@ export default function ContractDrawer({
                             <div className="chat-bubble-ai">
                               <div className="qa-answer-top">
                                 <span className="qa-answer-label">
-                                  <CheckCircleIcon size={14} /> Grounded Answer
+                                  <CheckCircleIcon size={14} /> Plain-English Answer
                                 </span>
                                 <div className="qa-answer-badges">
                                   {turn.latencyMs > 0 && <span className="mono-caption">{(turn.latencyMs / 1000).toFixed(1)}s</span>}
@@ -1448,7 +1448,7 @@ export default function ContractDrawer({
 
                               {turn.indian_law_refs?.length > 0 && (
                                 <div className="law-ref-stack">
-                                  <span className="law-ref-badge">Applicable Indian Law</span>
+                                  <span className="law-ref-badge">Relevant Indian Law</span>
                                   <div className="citation-row">
                                     {turn.indian_law_refs.map((law, i) => (
                                       <span key={i} className="law-ref-pill">{law}</span>

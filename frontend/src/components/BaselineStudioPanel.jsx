@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { baselinesApi, contractsApi } from "../api/client";
 import { BookmarkIcon, CheckCircleIcon, CheckIcon, CopyIcon, DownloadIcon, LayersIcon, TrashIcon } from "./Icons";
+import LegalDocumentPaper from "./LegalDocumentPaper";
 
 export default function BaselineStudioPanel({
   token,
@@ -300,7 +301,15 @@ export default function BaselineStudioPanel({
                   </div>
                 )}
               </div>
-              <pre className="paper-manuscript" style={{ maxHeight: 420, overflow: "auto" }}>{stdResult.standardized_text}</pre>
+              <LegalDocumentPaper
+                title={stdResult.title || title}
+                subtitle="Gold-Standard Presentation Baseline (Section 4b)"
+                jurisdiction={jurisdiction}
+                text={stdResult.standardized_text}
+                kind="contract"
+                compact
+                showPrintButton
+              />
             </div>
           </div>
         )}

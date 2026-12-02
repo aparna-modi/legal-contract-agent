@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 import time
 from typing import Optional, Type, TypeVar
 
@@ -13,37 +14,41 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
+# Current, low-latency Gemini models verified live against google-genai v1.
+# gemini-3.1-flash-lite (primary) -> gemini-3.6-flash (2.3s full Flash backup) -> gemini-3.5-flash-lite.
 FAST_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 BALANCED_GEMINI_MODELS = (
-    "gemini-3.5-flash-lite",
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
     "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
 STRONG_GEMINI_MODELS = (
-    "gemini-3.5-flash",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 )
-MODEL_TRANSIENT_COOLDOWN_SECONDS = 15.0
-MODEL_QUOTA_COOLDOWN_SECONDS = 45.0
+MODEL_TRANSIENT_COOLDOWN_SECONDS = 60.0
+MODEL_QUOTA_COOLDOWN_SECONDS = 90.0
 MODEL_NOT_FOUND_COOLDOWN_SECONDS = 300.0
 
 
 class LLMClient:
-    """Wrapper around Gemini (google-genai) and OpenAI with per-model cooldowns and bounded latency."""
+    """Wrapper around Gemini (google-genai) and OpenAI with per-model cooldowns, thinking control, and bounded latency."""
 
     def __init__(self) -> None:
         self._disabled_gemini_keys: set[str] = set()
         self._disabled_openai_keys: set[str] = set()
         self._model_cooldowns: dict[str, float] = {}
         self._clients: dict[str, object] = {}
+        self._lock = threading.Lock()
+        self._openai_client = httpx.Client(
+            timeout=30.0,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+        )
         self._last_used_model: Optional[str] = None
 
     def _get_gemini_key(self) -> Optional[str]:
@@ -61,18 +66,58 @@ class LLMClient:
     def is_llm_available(self) -> bool:
         return bool(self._get_gemini_key() or self._get_openai_key())
 
-    def _get_genai_client(self, api_key: str, timeout_seconds: float = 45.0):
-        bucket_ms = 90_000 if timeout_seconds >= 55.0 else (55_000 if timeout_seconds >= 35.0 else 32_000)
+    def _get_genai_client(self, api_key: str, timeout_seconds: float = 28.0):
+        # Gemini API enforces >= 10s server deadlines; bucket cleanly so congested models fail over fast
+        # (12s for short/medium calls, 24s for analysis/strategy, 50s for long contract drafts/rewrites).
+        if timeout_seconds <= 15.0:
+            bucket_ms = 12_000
+        elif timeout_seconds <= 30.0:
+            bucket_ms = 24_000
+        elif timeout_seconds <= 42.0:
+            bucket_ms = 36_000
+        else:
+            bucket_ms = 50_000
         cache_key = f"{api_key}:{bucket_ms}"
-        if cache_key not in self._clients:
-            from google import genai
-            from google.genai import types
+        with self._lock:
+            if cache_key not in self._clients:
+                from google import genai
+                from google.genai import types
 
-            self._clients[cache_key] = genai.Client(
-                api_key=api_key,
-                http_options=types.HttpOptions(timeout=bucket_ms),
-            )
-        return self._clients[cache_key]
+                self._clients[cache_key] = genai.Client(
+                    api_key=api_key,
+                    http_options=types.HttpOptions(timeout=bucket_ms),
+                )
+            return self._clients[cache_key]
+
+    @staticmethod
+    def _build_generate_config(
+        *,
+        types_mod,
+        model: str,
+        tier: str,
+        max_output_tokens: int,
+        system_instruction: Optional[str],
+        response_schema: Optional[Type[BaseModel]],
+    ):
+        is_gemini_4 = model.startswith("gemini-4")
+        is_modern_35_or_4 = is_gemini_4 or model.startswith(("gemini-3.5", "gemini-3.6", "gemini-3.7", "gemini-3.8"))
+        # Gemini 4 requires >= 32,768 max_output_tokens and rejects thinking_level="minimal".
+        effective_max_tokens = max(max_output_tokens, 32768) if is_gemini_4 else max_output_tokens
+        thinking_level = "minimal" if (tier == "fast" and not is_gemini_4) else "low"
+
+        cfg_kwargs: dict = {
+            "max_output_tokens": effective_max_tokens,
+        }
+        if not is_modern_35_or_4:
+            cfg_kwargs["temperature"] = 0.15
+        if hasattr(types_mod, "ThinkingConfig"):
+            cfg_kwargs["thinking_config"] = types_mod.ThinkingConfig(thinking_level=thinking_level)
+        if system_instruction:
+            cfg_kwargs["system_instruction"] = system_instruction
+        if response_schema is not None:
+            cfg_kwargs["response_mime_type"] = "application/json"
+            cfg_kwargs["response_schema"] = response_schema
+        return types_mod.GenerateContentConfig(**cfg_kwargs)
 
     def _model_candidates(self, tier: str = "balanced") -> tuple[str, ...]:
         override = os.environ.get("GEMINI_LLM_MODEL", "").strip()
@@ -155,7 +200,7 @@ class LLMClient:
         try:
             from google.genai import types
 
-            client = self._get_genai_client(gemini_key)
+            client = self._get_genai_client(gemini_key, timeout_seconds=timeout)
             prompt = (
                 "Transcribe all readable legal text from this scanned PDF contract accurately. "
                 "Preserve section headings, numbering, and clauses. "
@@ -163,11 +208,20 @@ class LLMClient:
                 "Output only the transcribed contract text without commentary."
             )
             pdf_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-            for model in self._model_candidates():
+            for model in self._model_candidates("fast"):
                 if self._model_cooldowns.get(model, 0.0) > time.monotonic():
                     continue
                 try:
-                    resp = client.models.generate_content(model=model, contents=[pdf_part, prompt])
+                    ocr_cfg = (
+                        types.GenerateContentConfig(thinking_config=types.ThinkingConfig(thinking_level="minimal"))
+                        if (hasattr(types, "ThinkingConfig") and not model.startswith("gemini-4"))
+                        else None
+                    )
+                    resp = client.models.generate_content(
+                        model=model,
+                        contents=[pdf_part, prompt],
+                        **({"config": ocr_cfg} if ocr_cfg else {}),
+                    )
                     text = getattr(resp, "text", None)
                     if text and text.strip():
                         pages = [p.strip() for p in text.split("---PAGE_BREAK---") if p.strip()]
@@ -178,7 +232,7 @@ class LLMClient:
                     if any(k in msg for k in ("api key", "401", "403")):
                         self._disabled_gemini_keys.add(gemini_key)
                         return None
-                    if any(k in msg for k in ("not found", "404")):
+                    if any(k in msg for k in ("not found", "404", "invalid_argument", "400")):
                         self._model_cooldowns[model] = time.monotonic() + MODEL_NOT_FOUND_COOLDOWN_SECONDS
                     elif any(k in msg for k in ("503", "504", "429", "quota", "timeout", "timed out", "deadline_exceeded", "unavailable")):
                         self._model_cooldowns[model] = time.monotonic() + MODEL_TRANSIENT_COOLDOWN_SECONDS
@@ -199,38 +253,46 @@ class LLMClient:
     ) -> Optional[T]:
         try:
             from google.genai import types
-
-            client = self._get_genai_client(api_key, timeout_seconds=timeout)
         except Exception:
             return None
 
         deadline = time.monotonic() + timeout
         candidates = self._model_candidates(tier)
-        for idx, model in enumerate(candidates):
+        now_start = time.monotonic()
+        active_candidates = [m for m in candidates if self._model_cooldowns.get(m, 0.0) <= now_start]
+        if not active_candidates and candidates:
+            # Never starve completely during brief dual-503 spikes: probe the model whose cooldown expires soonest.
+            soonest = min(candidates, key=lambda m: self._model_cooldowns.get(m, 0.0))
+            if self._model_cooldowns.get(soonest, 0.0) - now_start <= MODEL_QUOTA_COOLDOWN_SECONDS:
+                active_candidates = [soonest]
+        for idx, model in enumerate(active_candidates):
             now = time.monotonic()
-            if self._model_cooldowns.get(model, 0.0) > now:
-                continue
             if deadline - now < 1.5:
                 break
 
-            has_fallback_model = any(
-                self._model_cooldowns.get(m, 0.0) <= now for m in candidates[idx + 1 :]
+            has_fallback_model = idx + 1 < len(active_candidates)
+            # Fail over quickly (12s) on short/medium structured calls when a healthy sibling model is ready,
+            # so a single model's high-demand 503 stall never delays the user by 25-35 seconds.
+            if has_fallback_model and max_output_tokens <= 4500:
+                attempt_timeout = min(timeout, 12.0 if max_output_tokens <= 2800 else 18.0)
+            else:
+                attempt_timeout = timeout
+            call_client = self._get_genai_client(api_key, timeout_seconds=attempt_timeout)
+            gen_config = self._build_generate_config(
+                types_mod=types,
+                model=model,
+                tier=tier,
+                max_output_tokens=max_output_tokens,
+                system_instruction=system_instruction,
+                response_schema=schema,
             )
-            cfg_kwargs: dict = {
-                "temperature": 0.15,
-                "max_output_tokens": max_output_tokens,
-                "response_mime_type": "application/json",
-                "response_schema": schema,
-            }
-            if system_instruction:
-                cfg_kwargs["system_instruction"] = system_instruction
 
             for attempt in range(2):
                 try:
-                    resp = client.models.generate_content(
+                    resp = call_client.models.generate_content(
                         model=model,
                         contents=prompt,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
+                        config=gen_config,
                     )
                     output = getattr(resp, "text", None)
                     if output and output.strip():
@@ -263,9 +325,9 @@ class LLMClient:
                         and attempt == 0
                         and (deadline - time.monotonic()) > 4.0
                     ):
-                        time.sleep(0.7)
+                        time.sleep(0.5)
                         continue
-                    if any(k in msg for k in ("not found", "404")):
+                    if any(k in msg for k in ("not found", "404", "invalid_argument", "400")):
                         self._model_cooldowns[model] = time.monotonic() + MODEL_NOT_FOUND_COOLDOWN_SECONDS
                     elif is_quota:
                         self._model_cooldowns[model] = time.monotonic() + MODEL_QUOTA_COOLDOWN_SECONDS
@@ -293,32 +355,34 @@ class LLMClient:
 
         deadline = time.monotonic() + timeout
         candidates = self._model_candidates(tier)
-        for idx, model in enumerate(candidates):
+        now_start = time.monotonic()
+        active_candidates = [m for m in candidates if self._model_cooldowns.get(m, 0.0) <= now_start]
+        if not active_candidates and candidates:
+            # Never starve completely during brief dual-503 spikes: probe the model whose cooldown expires soonest.
+            soonest = min(candidates, key=lambda m: self._model_cooldowns.get(m, 0.0))
+            if self._model_cooldowns.get(soonest, 0.0) - now_start <= MODEL_QUOTA_COOLDOWN_SECONDS:
+                active_candidates = [soonest]
+        for idx, model in enumerate(active_candidates):
             now = time.monotonic()
-            if self._model_cooldowns.get(model, 0.0) > now:
-                continue
             if deadline - now < 1.5:
                 break
 
-            has_fallback_model = any(
-                self._model_cooldowns.get(m, 0.0) <= now for m in candidates[idx + 1 :]
+            has_fallback_model = idx + 1 < len(active_candidates)
+            gen_config = self._build_generate_config(
+                types_mod=types,
+                model=model,
+                tier=tier,
+                max_output_tokens=max_output_tokens,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
             )
-            cfg_kwargs: dict = {
-                "temperature": 0.15,
-                "max_output_tokens": max_output_tokens,
-            }
-            if system_instruction:
-                cfg_kwargs["system_instruction"] = system_instruction
-            if response_schema is not None:
-                cfg_kwargs["response_mime_type"] = "application/json"
-                cfg_kwargs["response_schema"] = response_schema
 
             for attempt in range(2):
                 try:
                     resp = client.models.generate_content(
                         model=model,
                         contents=prompt,
-                        config=types.GenerateContentConfig(**cfg_kwargs),
+                        config=gen_config,
                     )
                     output = getattr(resp, "text", None)
                     if output and output.strip():
@@ -345,9 +409,9 @@ class LLMClient:
                         and attempt == 0
                         and (deadline - time.monotonic()) > 4.0
                     ):
-                        time.sleep(0.7)
+                        time.sleep(0.5)
                         continue
-                    if any(k in msg for k in ("not found", "404")):
+                    if any(k in msg for k in ("not found", "404", "invalid_argument", "400")):
                         self._model_cooldowns[model] = time.monotonic() + MODEL_NOT_FOUND_COOLDOWN_SECONDS
                     elif is_quota:
                         self._model_cooldowns[model] = time.monotonic() + MODEL_QUOTA_COOLDOWN_SECONDS
@@ -377,16 +441,16 @@ class LLMClient:
         if json_mode:
             payload["response_format"] = {"type": "json_object"}
         try:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.post(
-                    "https://api.openai.com/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    json=payload,
-                )
-                if resp.status_code == 200:
-                    return resp.json()["choices"][0]["message"]["content"].strip()
-                if resp.status_code in (401, 403):
-                    self._disabled_openai_keys.add(api_key)
+            resp = self._openai_client.post(
+                "https://api.openai.com/v1/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}"},
+                json=payload,
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                return resp.json()["choices"][0]["message"]["content"].strip()
+            if resp.status_code in (401, 403):
+                self._disabled_openai_keys.add(api_key)
         except Exception:
             pass
         return None

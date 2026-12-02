@@ -74,10 +74,13 @@ function exportComparisonMarkdown(result) {
   if (result.modified?.length) {
     lines.push(`## Modified Clauses (${result.modified.length})`, "");
     result.modified.forEach((m, idx) => {
-      lines.push(`### ${idx + 1}. ${m.clause_type} (${Math.round((m.similarity || 0) * 100)}% match)`);
-      if (m.change_notes?.length) lines.push(`- **Notes:** ${m.change_notes.join("; ")}`);
-      lines.push(`- **${result.contract_a} (${(m.risk_a || "low").toUpperCase()}):** ${m.text_a}`);
-      lines.push(`- **${result.contract_b} (${(m.risk_b || "low").toUpperCase()}):** ${m.text_b}`, "");
+      const pct = Math.round(((m.word_similarity ?? m.similarity ?? 0)) * 100);
+      const impact = m.risk_impact === "riskier_in_b" ? "RISKIER IN B" : m.risk_impact === "safer_in_b" ? "SAFER IN B" : "NEUTRAL";
+      lines.push(`### ${idx + 1}. ${m.clause_type} (${m.change_magnitude || "Revised"} · ${pct}% wording overlap · ${impact})`);
+      if (m.plain_english_diff) lines.push(`- **What Changed:** ${m.plain_english_diff}`);
+      if (m.change_notes?.length) lines.push(`- **Details:** ${m.change_notes.join("; ")}`);
+      lines.push(`- **A · ${result.contract_a} (${(m.risk_a || "low").toUpperCase()}):** ${m.text_a}`);
+      lines.push(`- **B · ${result.contract_b} (${(m.risk_b || "low").toUpperCase()}):** ${m.text_b}`, "");
     });
   }
   if (result.added?.length) {
@@ -127,7 +130,7 @@ export default function Compare() {
   const [result, setResult] = useState(null);
   const [benchmarkResult, setBenchmarkResult] = useState(null);
   const [tab, setTab] = useState("modified");
-  const [redline, setRedline] = useState(true);
+  const [diffMode, setDiffMode] = useState("smart"); // "smart" | "word" | "clean"
 
   const [counterRedlines, setCounterRedlines] = useState({});
   const [counterBusy, setCounterBusy] = useState({});
@@ -498,9 +501,10 @@ export default function Compare() {
                   ))}
                 </div>
                 {tab === "modified" && (
-                  <div className="segmented-control">
-                    <button type="button" className={`seg-btn ${redline ? "active" : ""}`} onClick={() => setRedline(true)}>Redline Diff</button>
-                    <button type="button" className={`seg-btn ${!redline ? "active" : ""}`} onClick={() => setRedline(false)}>Clean Text</button>
+                  <div className="segmented-control" role="tablist" aria-label="Diff display mode">
+                    <button type="button" className={`seg-btn ${diffMode === "smart" ? "active" : ""}`} onClick={() => setDiffMode("smart")}>Smart View</button>
+                    <button type="button" className={`seg-btn ${diffMode === "word" ? "active" : ""}`} onClick={() => setDiffMode("word")}>Word Diff</button>
+                    <button type="button" className={`seg-btn ${diffMode === "clean" ? "active" : ""}`} onClick={() => setDiffMode("clean")}>Clean Text</button>
                   </div>
                 )}
               </div>
@@ -511,14 +515,37 @@ export default function Compare() {
                     result.modified.length === 0
                       ? <div className="surface-card state-box"><p>No modified clauses detected.</p></div>
                       : result.modified.map((item, i) => {
-                          const diff = redline ? wordDiff(item.text_a, item.text_b) : null;
+                          const wordSim = typeof item.word_similarity === "number" ? item.word_similarity : (item.similarity || 0);
+                          const isMajorRewrite = wordSim < 0.35;
+                          const showWordDiff = diffMode === "word" || (diffMode === "smart" && !isMajorRewrite);
+                          const diff = showWordDiff ? wordDiff(item.text_a, item.text_b) : null;
                           const cr = counterRedlines[i];
+                          const impact = item.risk_impact || "neutral";
+                          const impactClass = impact === "riskier_in_b" ? "impact-riskier" : impact === "safer_in_b" ? "impact-safer" : "";
+                          const impactLabel = impact === "riskier_in_b" ? "Riskier in B" : impact === "safer_in_b" ? "Safer in B" : "Neutral Edit";
+                          const plainSummary = item.plain_english_diff || (item.change_notes || []).join(" ");
+                          const extraNotes = (item.change_notes || []).filter((n) => n && !plainSummary.includes(n));
                           return (
                             <article key={i} className="surface-card diff-card">
                               <div className="diff-card-head">
-                                <span className="clause-category">{item.clause_type}</span>
+                                <div className="clause-head-right" style={{ gap: 8 }}>
+                                  <span className="clause-category">{item.clause_type}</span>
+                                  <span
+                                    className={
+                                      impact === "riskier_in_b"
+                                        ? "risk-pill risk-high"
+                                        : impact === "safer_in_b"
+                                          ? "risk-pill risk-low"
+                                          : "mono-tag"
+                                    }
+                                  >
+                                    {impactLabel}
+                                  </span>
+                                </div>
                                 <div className="clause-head-right">
-                                  <span className="mono-caption">{Math.round((item.similarity || 0) * 100)}% semantic match</span>
+                                  <span className="mono-caption">
+                                    {item.change_magnitude || (isMajorRewrite ? "Major Rewrite" : "Revised")} · {Math.round(wordSim * 100)}% overlap
+                                  </span>
                                   <button
                                     type="button"
                                     className="btn btn-secondary btn-sm"
@@ -529,22 +556,36 @@ export default function Compare() {
                                   </button>
                                 </div>
                               </div>
-                              {item.change_notes?.length > 0 && (
-                                <div className="diff-notes">
-                                  {item.change_notes.map((n, j) => <span key={j} className="diff-note-pill">{n}</span>)}
+
+                              {plainSummary && (
+                                <div className={`diff-plain-summary ${impactClass}`}>
+                                  <strong>What Changed:</strong> {plainSummary}
                                 </div>
                               )}
+
+                              {extraNotes.length > 0 && (
+                                <div className="diff-notes">
+                                  {extraNotes.map((n, j) => <span key={j} className="diff-note-pill">{n}</span>)}
+                                </div>
+                              )}
+
+                              {diffMode === "smart" && isMajorRewrite && (
+                                <div className="muted-caption" style={{ fontSize: "0.78rem" }}>
+                                  Major rewrite ({Math.round(wordSim * 100)}% shared wording) — displaying clean side-by-side text for readability. Switch to <strong>Word Diff</strong> above to inspect word-level deletions.
+                                </div>
+                              )}
+
                               <div className="diff-columns">
                                 {[
-                                  [result.contract_a, item.risk_a, item.text_a, diff?.left],
-                                  [result.contract_b, item.risk_b, item.text_b, diff?.right],
-                                ].map(([docTitle, risk, text, segs], side) => (
-                                  <div key={side} className="diff-pane">
+                                  [`A · ${result.contract_a}`, item.risk_a, item.text_a, diff?.left, "pane-baseline"],
+                                  [`B · ${result.contract_b}`, item.risk_b, item.text_b, diff?.right, "pane-revised"],
+                                ].map(([docTitle, risk, text, segs, paneCls], side) => (
+                                  <div key={side} className={`diff-pane ${paneCls}`}>
                                     <div className="diff-pane-head">
                                       <span>{docTitle}</span>
                                       <span className={`risk-pill risk-${risk || "low"}`}>{(risk || "low").toUpperCase()}</span>
                                     </div>
-                                    {redline ? <RedlineText segments={segs} /> : <p>{text}</p>}
+                                    {showWordDiff ? <RedlineText segments={segs} /> : <p className="redline-prose">{text}</p>}
                                   </div>
                                 ))}
                               </div>

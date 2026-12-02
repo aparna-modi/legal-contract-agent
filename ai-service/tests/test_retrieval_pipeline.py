@@ -116,6 +116,8 @@ def test_insufficient_information_hallucination_defense(test_retrieval_service):
 def test_gemini_grounded_answer_synthesis_mocked(test_retrieval_service, monkeypatch):
     expected_answer = "According to Page 2, Section 'Termination', either party may terminate with 30 days notice."
 
+    # Simulate a configured Gemini key so the mocked LLM path runs even in CI without .env
+    monkeypatch.setattr("services.retrieval_service.llm_client.is_llm_available", lambda: True)
     monkeypatch.setattr(
         "services.retrieval_service.llm_client.generate_structured",
         lambda **kwargs: GroundedAnswerSchema(is_supported=True, answer=expected_answer),
@@ -147,6 +149,8 @@ def test_gemini_unsupported_abstention_override(test_retrieval_service, monkeypa
     ]
     test_retrieval_service.store.upsert_chunks("user_101", "doc_refuse", chunks)
 
+    # Simulate a configured Gemini key so the mocked LLM path runs even in CI without .env
+    monkeypatch.setattr("services.retrieval_service.llm_client.is_llm_available", lambda: True)
     monkeypatch.setattr(
         "services.retrieval_service.llm_client.generate_structured",
         lambda **kwargs: GroundedAnswerSchema(
@@ -253,4 +257,112 @@ def test_out_of_scope_refused_when_llm_falls_back_offline(test_retrieval_service
     )
     assert res["insufficient_information"] is True
     assert "not found in the contract" in res["answer"].lower()
+    assert res["results"] == []
+
+
+def test_library_search_finds_liability_cap_across_docs_even_with_stale_vectors(
+    test_retrieval_service, monkeypatch
+):
+    """Regression: library search must find exact clauses across multiple contracts with shared chunk_ids even when dense vectors miss."""
+    monkeypatch.setattr("services.retrieval_service.llm_client.is_llm_available", lambda: False)
+
+    v1_chunks = [
+        {
+            "chunk_id": "chunk_0001",
+            "text": "9.1 Unilateral Termination by Vendor. Vendor may terminate immediately without notice if invoice is overdue.",
+            "section": "9. TERMINATION, DEFAULT AND FORFEITURE",
+            "clause_type": "Termination",
+            "page_number": 4,
+        },
+        {
+            "chunk_id": "chunk_0002",
+            "text": "8.1 Limitation of Liability. Vendor's total aggregate liability shall not exceed one (1) month of fees paid, while Client has unlimited liability.",
+            "section": "8. LIMITATION OF LIABILITY",
+            "clause_type": "Limitation of Liability",
+            "page_number": 3,
+        },
+    ]
+    v2_chunks = [
+        {
+            "chunk_id": "chunk_0001",
+            "text": "10.2 Pro-Rata Settlement & 30-Day Exit Transition. Upon early termination, Client pays strictly for delivered milestones.",
+            "section": "10. TERMINATION AND EXIT TRANSITION ASSISTANCE",
+            "clause_type": "Termination",
+            "page_number": 4,
+        },
+        {
+            "chunk_id": "chunk_0002",
+            "text": "7.1 Mutual Liability Cap. Each party's aggregate liability under this Agreement shall not exceed twelve (12) months of fees paid.",
+            "section": "7. LIMITATION OF LIABILITY",
+            "clause_type": "Limitation of Liability",
+            "page_number": 3,
+        },
+    ]
+
+    test_retrieval_service.store.upsert_chunks("user_lib", "doc_v1", v1_chunks)
+    test_retrieval_service.store.upsert_chunks("user_lib", "doc_v2", v2_chunks)
+
+    # Simulate legacy/mismatched dense vectors returning ONLY low-similarity Termination chunks (exact screenshot bug).
+    def stale_dense_search(user_id, query_vector, document_id=None, top_k=5):
+        return [
+            {
+                "vector_id": "stale_1",
+                "chunk_id": "chunk_0001",
+                "document_id": "doc_v2",
+                "user_id": user_id,
+                "text": v2_chunks[0]["text"],
+                "similarity_score": 0.02,
+                "page_number": 4,
+                "section": v2_chunks[0]["section"],
+                "clause_type": "Termination",
+            },
+            {
+                "vector_id": "stale_2",
+                "chunk_id": "chunk_0001",
+                "document_id": "doc_v1",
+                "user_id": user_id,
+                "text": v1_chunks[0]["text"],
+                "similarity_score": 0.01,
+                "page_number": 4,
+                "section": v1_chunks[0]["section"],
+                "clause_type": "Termination",
+            },
+        ]
+
+    monkeypatch.setattr(test_retrieval_service.store, "search", stale_dense_search)
+
+    titles = {
+        "doc_v1": "Aarav Kaveri MSA V1 Initial Vendor Draft",
+        "doc_v2": "Aarav Kaveri MSA V2 Negotiated Balanced Draft",
+    }
+    res = test_retrieval_service.retrieve(
+        query="Limitation of liability cap",
+        user_id="user_lib",
+        document_id=None,
+        document_titles=titles,
+        top_k=6,
+        min_score=0.20,
+    )
+
+    assert res["insufficient_information"] is False
+    assert len(res["results"]) >= 2
+    returned_docs = {r["document_id"] for r in res["results"]}
+    assert {"doc_v1", "doc_v2"}.issubset(returned_docs)
+    for r in res["results"]:
+        assert "liability" in r["text"].lower()
+        assert r["score"] >= 0.45
+    assert "Aarav Kaveri MSA V1" in res["answer"]
+    assert "Aarav Kaveri MSA V2" in res["answer"]
+
+    # Out-of-scope library query must return empty results (no irrelevant 1% match cards).
+    oos = test_retrieval_service.retrieve(
+        query="orbital spacecraft fuel reimbursement",
+        user_id="user_lib",
+        document_id=None,
+        document_titles=titles,
+        top_k=6,
+        min_score=0.20,
+    )
+    assert oos["insufficient_information"] is True
+    assert oos["results"] == []
 

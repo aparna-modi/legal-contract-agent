@@ -22,7 +22,10 @@ export const AuthProvider = ({ children }) => {
       return null;
     }
   });
-  const [sessionReady, setSessionReady] = useState(() => !localStorage.getItem("jwt"));
+  // Render immediately when a cached session exists while verifying/refreshing in the background.
+  const [sessionReady, setSessionReady] = useState(
+    () => !localStorage.getItem("jwt") || Boolean(localStorage.getItem("user"))
+  );
 
   const persistSession = useCallback((userData, jwtToken) => {
     setUser(userData);

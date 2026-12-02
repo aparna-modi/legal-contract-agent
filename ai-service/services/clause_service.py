@@ -42,7 +42,10 @@ TAXONOMY_PATTERNS: Dict[str, List[re.Pattern]] = {
         re.compile(r"\b(?:force majeure|acts? of god|unforeseen circumstances|pandemic|epidemic|lockdown|civil commotion|beyond (?:its |the )?reasonable control)\b", re.I),
     ],
     "Property Schedule & Conveyance": [
-        re.compile(r"\b(?:schedule ['\"]?[ab]['\"]?|apartment (?:no|flat)|super built[- ]up area|undivided share|uds|car parking|khata|rera registration|premises|leasehold|sale deed|vacant(?:,\s*peaceful,)?\s*(?:physical\s*)?possession|handover of physical possession|closing date|grace period|bescom|bwssb|bounded on)\b", re.I),
+        re.compile(r"\b(?:apartment (?:no|flat)|flat no\.?|super built[- ]up area|carpet area|undivided share|uds|car parking|khata|rera registration|demised premises|immovable property|leasehold|sale deed|conveyance deed|vacant(?:,\s*peaceful,)?\s*(?:physical\s*)?possession|handover of physical possession|bescom|bwssb|bounded on|schedule ['\"]?[ab]['\"]?\s*(?:property|immovable|apartment|flat|land))\b", re.I),
+    ],
+    "Scope of Services & SLA": [
+        re.compile(r"\b(?:scope of services|statement of work|\bsow\b|service level|uptime|deliverables?|acceptance testing|\buat\b|implementation milestone|subscription access|saas platform|technical support|maintenance window)\b", re.I),
     ],
     "Parties & Preamble": [
         re.compile(r"\b(?:this agreement (?:to sell )?(?:is )?(?:entered into|executed)|by and between|between the parties|party of the (?:first|other|second|one) part|in witness whereof)\b", re.I),
@@ -65,6 +68,7 @@ INDIAN_LAW_MAP: Dict[str, str] = {
     "Representations, Warranties & Covenants": "Indian Contract Act, 1872 — Sec. 17–19 (Fraud/Misrepresentation); Transfer of Property Act, 1882 — Sec. 55 (Seller's Title Disclosure)",
     "Force Majeure": "Indian Contract Act, 1872 — Sec. 32 (Contingent Contracts) & Sec. 56 (Doctrine of Frustration / Impossibility)",
     "Property Schedule & Conveyance": "Transfer of Property Act, 1882 — Sec. 54 & 55 (Sale of Immovable Property); Registration Act, 1908 — Sec. 17; RERA, 2016",
+    "Scope of Services & SLA": "Indian Contract Act, 1872 — Sec. 37 (Obligation of Parties to Perform) & Sec. 55 (Effect of Failure to Perform at Fixed Time)",
     "Parties & Preamble": "Indian Contract Act, 1872 — Sec. 10 & Sec. 11 (Competency of Parties & Valid Contract Formation); Indian Stamp Act, 1899 — Sec. 35",
     "General Provision": "Indian Contract Act, 1872 — Sec. 10 (General Enforceability of Agreements)",
 }
@@ -102,8 +106,8 @@ RISK_PATTERNS: Dict[str, List[Tuple[re.Pattern, str]]] = {
             "Exposes a party to steep financial penalties, high late fees, deposit forfeiture, uncapped liability, or one-sided/immediate termination without notice.",
         ),
         (
-            re.compile(r"\b(?:indemnif(?:y|ication).{0,100}against any and all claims|broad third[- ]party claims?|indemnify.{0,40}negligence)\b", re.I),
-            "Broad indemnification obligation that may create uncapped exposure to third-party claims and legal costs.",
+            re.compile(r"\b(?:broad unilateral.{0,45}indemnit|unconditionally.{0,45}indemnif|indemnif(?:y|ication).{0,260}against any and all claims|broad third[- ]party claims?|indemnif(?:y|ication).{0,420}(?:own|sole|vendor'?s|provider'?s)\s+negligence|(?:partially|even where)\s+attributable\s+to.{0,70}negligence)\b", re.I | re.S),
+            "Broad or one-sided indemnification obligation (including covering the other party's own negligence) that creates severe uncapped exposure to lawsuits and legal costs.",
         ),
         (
             re.compile(r"\b(?:non[- ]compete.{0,60}(?:\d+[- ]mile radius|(?:twelve|twenty[- ]four|12|24)\s*(?:\(\d+\)\s*)?months)|worldwide non[- ]compete)\b", re.I),
@@ -195,25 +199,26 @@ def get_ipc_bns_reference(clause_type: str, text: str = "") -> str:
 
 
 def build_plain_english_fallback(clause_type: str, text: str, risk_reason: str = "") -> str:
-    """Create a concise counsel-grade practical interpretation when running offline."""
+    """Create a simple, everyday-English explanation when running offline."""
     clean = re.sub(r"\s+", " ", (text or "").strip())
     first_sent = re.split(r"(?<=[.!?])\s+", clean)[0][:220]
     summaries = {
-        "Parties & Preamble": f"Establishes the legal identities, capacity, and execution anchor of the contracting parties. Key excerpt: {first_sent}",
-        "Termination": f"Governs exit rights, default triggers, notice mechanics, and post-termination settlement obligations. {risk_reason}",
-        "Payment Terms & Consideration": f"Fixes commercial consideration, invoicing milestones, tax/duty allocation, and default payment remedies. Key excerpt: {first_sent}",
-        "Limitation of Liability": f"Allocates maximum financial exposure, liability caps, and consequential damage exclusions across the agreement. {risk_reason}",
-        "Indemnity & Defense": f"Allocates defense control and reimbursement liability for third-party claims, breaches, and statutory losses. {risk_reason}",
-        "Non-Compete & Restrictive Covenants": "Imposes post-contractual competitive restraints; under Section 27 of the Indian Contract Act, 1872, post-termination non-competes are generally void unless tied to goodwill sale.",
-        "Confidentiality & Non-Disclosure": "Establishes confidentiality boundaries, permitted disclosures, survival duration, and proprietary data safeguards.",
-        "Governing Law & Jurisdiction": f"Designates substantive governing law and exclusive territorial court venue for formal proceedings. Key excerpt: {first_sent}",
-        "Dispute Resolution & Arbitration": "Sets out pre-litigation escalation, arbitration seat, tribunal composition, and binding enforcement procedure.",
-        "Property Schedule & Conveyance": "Defines property boundaries, area specifications, title conveyance conditions, utility transfers, and handover timelines.",
-        "Representations, Warranties & Covenants": "Creates enforceable legal assurances on authority, marketable title, encumbrances, and statutory compliance.",
-        "Force Majeure": "Defines extraordinary excusing events, notice prerequisites, and suspension or termination thresholds during prolonged disruption.",
-        "Intellectual Property": "Separates pre-existing Background IP from foreground deliverables and specifies conditions governing IP transfer or licensing.",
+        "Parties & Preamble": f"Names the people or companies signing this contract and when it starts. From the text: {first_sent}",
+        "Termination": f"Explains how either side can cancel or end this contract, how much advance notice is needed, and what happens to payments when it ends. {risk_reason}",
+        "Payment Terms & Consideration": f"Sets the price, payment schedule, taxes, and any late fees. From the text: {first_sent}",
+        "Limitation of Liability": f"Sets the maximum amount of money either side can be forced to pay if something goes wrong, and lists types of indirect losses that are excluded. {risk_reason}",
+        "Indemnity & Defense": f"Explains who has to pay legal fees and cover losses if an outside third party files a claim or lawsuit related to this contract. {risk_reason}",
+        "Non-Compete & Restrictive Covenants": "Tries to stop a party from working with competitors or taking clients/staff. Note: Under Indian law (Section 27, Indian Contract Act), bans on competing after a contract ends are usually not enforceable in court.",
+        "Confidentiality & Non-Disclosure": "Requires private business details, client lists, or trade secrets shared under this contract to be kept secret and explains how long that secrecy lasts.",
+        "Governing Law & Jurisdiction": f"States which country/state's laws apply and which city's courts will handle any disagreement. From the text: {first_sent}",
+        "Dispute Resolution & Arbitration": "Explains the step-by-step process for solving disagreements — usually informal talks first, then private arbitration (an out-of-court decision) instead of a regular lawsuit.",
+        "Property Schedule & Conveyance": "Describes the exact property details (area, parking, boundaries), ownership paperwork, and when keys and possession will be handed over.",
+        "Scope of Services & SLA": f"Spells out the actual work, deliverables, uptime guarantees, and acceptance sign-off rules. From the text: {first_sent}",
+        "Representations, Warranties & Covenants": "Formal promises each side makes — such as having clean legal ownership and authority to sign — so you can hold them accountable if those promises turn out to be false.",
+        "Force Majeure": "Covers major unexpected events outside anyone's control (like natural disasters or lockdowns) and explains whether deadlines are paused or the deal can be cancelled.",
+        "Intellectual Property": "Clarifies who owns the work, designs, or software created under this contract versus the pre-existing tools each side already owned beforehand.",
     }
-    return summaries.get(clause_type, f"Establishes binding contractual obligations under {clause_type}: {first_sent}").strip()
+    return summaries.get(clause_type, f"Explains your rights and responsibilities under {clause_type}: {first_sent}").strip()
 
 
 def is_substantive_clause(text: str) -> bool:

@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { contractsApi } from "../api/client";
 import { CheckCircleIcon, CheckIcon, CopyIcon, DownloadIcon, PenToolIcon, ShieldCheckIcon } from "./Icons";
+import LegalDocumentPaper from "./LegalDocumentPaper";
 
 const ROLE_OPTIONS = [
   { id: "client_buyer", label: "Client / Buyer / Customer" },
@@ -292,9 +293,17 @@ export default function ProtectMySidePanel({ contract, token, onSavedNewVersion 
                 ))}
               </div>
             ) : (
-              <pre className="paper-manuscript" style={{ marginTop: 12, maxHeight: 460, overflow: "auto" }}>
-                {result.rewritten_full_text}
-              </pre>
+              <div style={{ marginTop: 12 }}>
+                <LegalDocumentPaper
+                  title={result.title || `${contract.title || "Commercial Agreement"} — Protective Redraft`}
+                  subtitle={`Prepared Exclusively for ${result.represented_party}`}
+                  jurisdiction={result.jurisdiction || contract.keyFacts?.governingLaw || "India (Indian Contract Act, 1872)"}
+                  text={result.rewritten_full_text}
+                  kind="contract"
+                  compact
+                  showPrintButton
+                />
+              </div>
             )}
 
             {result.enforceability_notes?.length > 0 && (

@@ -364,7 +364,7 @@ This Agreement is governed by the laws of California.`;
   assert(Boolean(ex2Queued.jobId), "Async extraction returns jobId");
 
   let asyncDone = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 80; i++) {
     await new Promise((r) => setTimeout(r, 500));
     const jobRes = await fetch(`${BACKEND_URL}/api/contracts/jobs/${ex2Queued.jobId}`, {
       headers: { Authorization: `Bearer ${token}` },

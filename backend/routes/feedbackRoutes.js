@@ -36,7 +36,7 @@ router.post("/", protect, async (req, res) => {
         rating,
         comment: String(comment || "").trim().slice(0, 500),
       },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
+      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
     );
 
     recordAudit(req, {

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 import time
@@ -115,6 +116,7 @@ class RetrieveRequest(BaseModel):
     user_id: str = Field(..., min_length=1, max_length=128)
     document_id: Optional[str] = Field(default=None, max_length=128)
     document_title: Optional[str] = Field(default=None, max_length=240)
+    document_titles: Optional[Dict[str, str]] = None
     top_k: int = Field(5, ge=1, le=50)
     min_score: float = Field(0.25, ge=0.0, le=1.0)
     use_reranker: bool = True
@@ -138,6 +140,7 @@ class LoopholeAuditRequest(BaseModel):
     user_party: str = Field(default="", max_length=160)
     user_role: str = Field(default="neutral", max_length=40)
     mode: str = Field(default="full_audit", max_length=32)
+    use_llm: bool = True
 
 
 class ApplyHardeningRequest(BaseModel):
@@ -208,13 +211,13 @@ class BenchmarkBaselineRequest(BaseModel):
 
 
 class ExportDocxRequest(BaseModel):
-    title: str = Field(default="Contract Agreement", max_length=240)
+    title: str = Field(default="Contract Agreement", max_length=500)
     full_text: str = Field(..., min_length=20, max_length=200_000)
-    subtitle: str = Field(default="", max_length=200)
-    jurisdiction: str = Field(default="", max_length=160)
+    subtitle: str = Field(default="", max_length=600)
+    jurisdiction: str = Field(default="", max_length=300)
     document_kind: str = Field(default="contract", max_length=40)
-    counsel_notes: List[str] = Field(default_factory=list, max_length=20)
-    disclaimer: str = Field(default="", max_length=500)
+    counsel_notes: List[str] = Field(default_factory=list, max_length=40)
+    disclaimer: str = Field(default="", max_length=1000)
 
 
 class CompareContractsRequest(BaseModel):
@@ -294,7 +297,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 
 @app.get("/", tags=["General"])
-async def root():
+def root():
     return {
         "status": "AI Service is running",
         "version": "3.0.0",
@@ -322,22 +325,22 @@ async def root():
 
 
 @app.get("/health", tags=["Health"])
-async def health():
+def health():
     return get_health_status()
 
 
 @app.get("/health/live", tags=["Health"])
-async def health_live():
+def health_live():
     return {"status": "alive", "service": "ai-service"}
 
 
 @app.get("/health/ping", tags=["Health"])
-async def health_ping():
+def health_ping():
     return {"status": "ok", "service": "ai-service"}
 
 
 @app.get("/health/ready", tags=["Health"])
-async def health_ready():
+def health_ready():
     s = get_health_status(include_vector_count=False)
     if not (s.get("embeddings_ready") and s.get("vector_store_ready")):
         raise HTTPException(status_code=503, detail="AI service dependencies are not ready.")
@@ -349,18 +352,19 @@ async def health_ready():
     }
 
 
-@app.post("/api/v1/extract", response_model=ExtractionResult, tags=["Extraction"], dependencies=AUTH)
-async def extract_document(
-    file: Optional[UploadFile] = File(None),
-    file_path: Optional[str] = Form(None),
-    title: Optional[str] = Form(None),
-    embed: bool = Form(True),
-    user_id: Optional[str] = Form(None),
-    document_id: Optional[str] = Form(None),
-    index_vector: bool = Form(False),
-):
-    if file is not None and file.filename:
-        result = await ExtractionService.extract_from_upload(file, embed=embed, custom_name=title)
+def _extract_and_index_sync(
+    *,
+    content: Optional[bytes],
+    filename: Optional[str],
+    file_path: Optional[str],
+    title: Optional[str],
+    embed: bool,
+    user_id: Optional[str],
+    document_id: Optional[str],
+    index_vector: bool,
+) -> ExtractionResult:
+    if content is not None and filename:
+        result = ExtractionService.extract_from_bytes(content, filename, embed=embed, custom_name=title)
     elif file_path:
         result = ExtractionService.extract_from_path(file_path, custom_name=title, embed=embed)
     else:
@@ -375,8 +379,42 @@ async def extract_document(
     return result
 
 
+@app.post("/api/v1/extract", response_model=ExtractionResult, tags=["Extraction"], dependencies=AUTH)
+async def extract_document(
+    file: Optional[UploadFile] = File(None),
+    file_path: Optional[str] = Form(None),
+    title: Optional[str] = Form(None),
+    embed: bool = Form(True),
+    user_id: Optional[str] = Form(None),
+    document_id: Optional[str] = Form(None),
+    index_vector: bool = Form(False),
+):
+    content: Optional[bytes] = None
+    filename: Optional[str] = None
+    if file is not None and file.filename:
+        content = await file.read()
+        filename = file.filename
+    elif not file_path:
+        raise HTTPException(
+            status_code=400,
+            detail="Either an uploaded 'file' or a 'file_path' parameter must be provided.",
+        )
+
+    return await asyncio.to_thread(
+        _extract_and_index_sync,
+        content=content,
+        filename=filename,
+        file_path=file_path,
+        title=title,
+        embed=embed,
+        user_id=user_id,
+        document_id=document_id,
+        index_vector=index_vector,
+    )
+
+
 @app.post("/api/v1/extract-path", response_model=ExtractionResult, tags=["Extraction"], dependencies=AUTH)
-async def extract_from_local_path(payload: ExtractPathRequest):
+def extract_from_local_path(payload: ExtractPathRequest):
     result = ExtractionService.extract_from_path(payload.file_path, custom_name=payload.title, embed=payload.embed)
     if payload.index_vector and payload.user_id and payload.document_id and result.chunks:
         vector_store.delete_by_document(payload.user_id, payload.document_id)
@@ -385,7 +423,7 @@ async def extract_from_local_path(payload: ExtractPathRequest):
 
 
 @app.post("/api/v1/analyze", tags=["Analysis"], dependencies=AUTH)
-async def analyze_contract(payload: AnalyzeContractRequest):
+def analyze_contract(payload: AnalyzeContractRequest):
     if not payload.full_text.strip():
         raise HTTPException(status_code=400, detail="Contract text cannot be empty.")
     return analysis_service.analyze_contract(
@@ -398,7 +436,7 @@ async def analyze_contract(payload: AnalyzeContractRequest):
 
 
 @app.post("/api/v1/compare", tags=["Analysis"], dependencies=AUTH)
-async def compare_contracts(payload: CompareContractsRequest):
+def compare_contracts(payload: CompareContractsRequest):
     if not payload.clauses_a and not payload.clauses_b:
         raise HTTPException(status_code=400, detail="Both contracts have no extracted clauses to compare.")
     return analysis_service.compare_contracts(
@@ -410,7 +448,7 @@ async def compare_contracts(payload: CompareContractsRequest):
 
 
 @app.post("/api/v1/embed", response_model=EmbedResponse, tags=["Embeddings"], dependencies=AUTH)
-async def generate_embeddings(payload: EmbedRequest):
+def generate_embeddings(payload: EmbedRequest):
     if not payload.texts:
         raise HTTPException(status_code=400, detail="The 'texts' list cannot be empty.")
     vectors = embedding_service.embed_batch(payload.texts, task_type=payload.task_type)
@@ -423,7 +461,7 @@ async def generate_embeddings(payload: EmbedRequest):
 
 
 @app.post("/api/v1/similarity", tags=["Embeddings"], dependencies=AUTH)
-async def calculate_similarity(payload: SimilarityRequest):
+def calculate_similarity(payload: SimilarityRequest):
     vec_a, vec_b = embedding_service.embed_batch([payload.text_a, payload.text_b], task_type="SEMANTIC_SIMILARITY")
     return {
         "similarity": embedding_service.cosine_similarity(vec_a, vec_b),
@@ -434,7 +472,7 @@ async def calculate_similarity(payload: SimilarityRequest):
 
 
 @app.post("/api/v1/vector/index", tags=["Vector Database"], dependencies=AUTH)
-async def index_chunks(payload: VectorIndexRequest):
+def index_chunks(payload: VectorIndexRequest):
     if not payload.chunks:
         raise HTTPException(status_code=400, detail="Chunks list cannot be empty.")
     if payload.replace:
@@ -450,7 +488,7 @@ async def index_chunks(payload: VectorIndexRequest):
 
 
 @app.post("/api/v1/vector/delete", tags=["Vector Database"], dependencies=AUTH)
-async def delete_vectors(payload: VectorDeleteRequest):
+def delete_vectors(payload: VectorDeleteRequest):
     if payload.document_id:
         deleted = vector_store.delete_by_document(payload.user_id, payload.document_id)
         msg = f"Removed {deleted} vectors for document '{payload.document_id}'."
@@ -467,7 +505,7 @@ async def delete_vectors(payload: VectorDeleteRequest):
 
 
 @app.get("/api/v1/vector/stats", tags=["Vector Database"], dependencies=AUTH)
-async def get_vector_stats(user_id: Optional[str] = Query(None)):
+def get_vector_stats(user_id: Optional[str] = Query(None)):
     stats = vector_store.stats()
     if user_id:
         stats["user_vectors"] = vector_store.count(user_id=user_id)
@@ -476,12 +514,13 @@ async def get_vector_stats(user_id: Optional[str] = Query(None)):
 
 
 @app.post("/api/v1/retrieve", tags=["Retrieval & RAG"], dependencies=AUTH)
-async def retrieve_passages(payload: RetrieveRequest):
+def retrieve_passages(payload: RetrieveRequest):
     return retrieval_service.retrieve(
         query=payload.query,
         user_id=payload.user_id,
         document_id=payload.document_id,
         document_title=payload.document_title,
+        document_titles=payload.document_titles,
         top_k=payload.top_k,
         min_score=payload.min_score,
         use_reranker=payload.use_reranker,
@@ -492,7 +531,7 @@ async def retrieve_passages(payload: RetrieveRequest):
 
 
 @app.post("/api/v1/redline", tags=["Playbook & Redline"], dependencies=AUTH)
-async def suggest_redline(payload: RedlineRequest):
+def suggest_redline(payload: RedlineRequest):
     if not payload.clause_text.strip():
         raise HTTPException(status_code=400, detail="Clause text is required.")
     return playbook_service.suggest_redline(
@@ -507,7 +546,7 @@ async def suggest_redline(payload: RedlineRequest):
 
 
 @app.post("/api/v1/playbook/evaluate", tags=["Playbook & Redline"], dependencies=AUTH)
-async def evaluate_playbook(payload: PlaybookEvaluateRequest):
+def evaluate_playbook(payload: PlaybookEvaluateRequest):
     return playbook_service.evaluate_playbook(
         clauses=payload.clauses,
         missing_clauses=payload.missing_clauses,
@@ -518,7 +557,7 @@ async def evaluate_playbook(payload: PlaybookEvaluateRequest):
 
 
 @app.post("/api/v1/playbook/generate-rules", tags=["Playbook & Redline"], dependencies=AUTH)
-async def generate_playbook_rules(payload: GeneratePlaybookRulesRequest):
+def generate_playbook_rules(payload: GeneratePlaybookRulesRequest):
     return playbook_service.generate_rules_from_policy(
         policy_text=payload.policy_text,
         jurisdiction=payload.jurisdiction,
@@ -526,7 +565,7 @@ async def generate_playbook_rules(payload: GeneratePlaybookRulesRequest):
 
 
 @app.post("/api/v1/draft-clause", tags=["Drafting"], dependencies=AUTH)
-async def draft_missing_clause(payload: DraftMissingClauseRequest):
+def draft_missing_clause(payload: DraftMissingClauseRequest):
     return analysis_service.draft_missing_clause(
         clause_type=payload.clause_type,
         document_name=payload.document_name,
@@ -538,12 +577,12 @@ async def draft_missing_clause(payload: DraftMissingClauseRequest):
 
 
 @app.get("/api/v1/draft/templates", tags=["Drafting"], dependencies=AUTH)
-async def list_draft_templates():
+def list_draft_templates():
     return {"templates": drafting_service.list_templates()}
 
 
 @app.post("/api/v1/draft", tags=["Drafting"], dependencies=AUTH)
-async def draft_contract(payload: DraftContractRequest):
+def draft_contract(payload: DraftContractRequest):
     return drafting_service.generate_draft(
         contract_type=payload.contract_type,
         title=payload.title,
@@ -562,7 +601,7 @@ async def draft_contract(payload: DraftContractRequest):
 
 
 @app.post("/api/v1/draft/revise", tags=["Drafting"], dependencies=AUTH)
-async def revise_contract_draft(payload: ReviseDraftRequest):
+def revise_contract_draft(payload: ReviseDraftRequest):
     return drafting_service.revise_draft(
         title=payload.title,
         current_text=payload.current_text,
@@ -572,7 +611,7 @@ async def revise_contract_draft(payload: ReviseDraftRequest):
 
 
 @app.post("/api/v1/loopholes/audit", tags=["Loopholes & Hardening"], dependencies=AUTH)
-async def audit_loopholes(payload: LoopholeAuditRequest):
+def audit_loopholes(payload: LoopholeAuditRequest):
     return loophole_service.audit_loopholes(
         document_name=payload.document_name,
         full_text=payload.full_text,
@@ -580,11 +619,12 @@ async def audit_loopholes(payload: LoopholeAuditRequest):
         user_role=payload.user_role,
         user_party=payload.user_party,
         mode=payload.mode,
+        use_llm=payload.use_llm,
     )
 
 
 @app.post("/api/v1/draft/harden", tags=["Loopholes & Hardening"], dependencies=AUTH)
-async def harden_initial_draft(payload: ApplyHardeningRequest):
+def harden_initial_draft(payload: ApplyHardeningRequest):
     return loophole_service.apply_hardening_resolutions(
         title=payload.title,
         draft_text=payload.draft_text,
@@ -594,7 +634,7 @@ async def harden_initial_draft(payload: ApplyHardeningRequest):
 
 
 @app.post("/api/v1/draft/standardize-baseline", tags=["Baselines"], dependencies=AUTH)
-async def standardize_baseline(payload: StandardizeBaselineRequest):
+def standardize_baseline(payload: StandardizeBaselineRequest):
     return drafting_service.standardize_presentation_baseline(
         title=payload.title,
         draft_text=payload.draft_text,
@@ -604,7 +644,7 @@ async def standardize_baseline(payload: StandardizeBaselineRequest):
 
 
 @app.post("/api/v1/baseline/benchmark", tags=["Baselines"], dependencies=AUTH)
-async def benchmark_baseline(payload: BenchmarkBaselineRequest):
+def benchmark_baseline(payload: BenchmarkBaselineRequest):
     return drafting_service.benchmark_against_baseline(
         baseline_title=payload.baseline_title,
         baseline_text=payload.baseline_text,
@@ -614,7 +654,7 @@ async def benchmark_baseline(payload: BenchmarkBaselineRequest):
 
 
 @app.post("/api/v1/contracts/rewrite-user-only", tags=["Protective Rewrite"], dependencies=AUTH)
-async def rewrite_contract_for_user(payload: ProtectiveRewriteRequest):
+def rewrite_contract_for_user(payload: ProtectiveRewriteRequest):
     return protective_rewrite_service.rewrite_for_user(
         document_name=payload.document_name,
         full_text=payload.full_text,
@@ -628,7 +668,7 @@ async def rewrite_contract_for_user(payload: ProtectiveRewriteRequest):
 
 
 @app.post("/api/v1/counsel/case-strategy", tags=["Counsel Strategy"], dependencies=AUTH)
-async def generate_case_strategy(payload: CaseStrategyRequest):
+def generate_case_strategy(payload: CaseStrategyRequest):
     return case_strategy_service.build_case_strategy(
         document_name=payload.document_name,
         full_text=payload.full_text,
@@ -642,7 +682,7 @@ async def generate_case_strategy(payload: CaseStrategyRequest):
 
 
 @app.post("/api/v1/counsel/legal-notice", tags=["Counsel Strategy"], dependencies=AUTH)
-async def draft_legal_notice(payload: LegalNoticeRequest):
+def draft_legal_notice(payload: LegalNoticeRequest):
     return case_strategy_service.draft_legal_notice(
         document_name=payload.document_name,
         parties=payload.parties,
@@ -658,7 +698,7 @@ async def draft_legal_notice(payload: LegalNoticeRequest):
 
 
 @app.post("/api/v1/negotiation/email", tags=["Playbook & Redline"], dependencies=AUTH)
-async def draft_negotiation_email(payload: NegotiationEmailRequest):
+def draft_negotiation_email(payload: NegotiationEmailRequest):
     return playbook_service.generate_negotiation_email(
         document_name=payload.document_name,
         represented_party=payload.represented_party,
@@ -672,7 +712,7 @@ async def draft_negotiation_email(payload: NegotiationEmailRequest):
 
 
 @app.post("/api/v1/export/docx", tags=["Export"], dependencies=AUTH)
-async def export_docx(payload: ExportDocxRequest):
+def export_docx(payload: ExportDocxRequest):
     docx_bytes = build_legal_docx(
         title=payload.title,
         full_text=payload.full_text,
@@ -691,7 +731,7 @@ async def export_docx(payload: ExportDocxRequest):
 
 
 @app.get("/metrics", response_class=PlainTextResponse, tags=["Observability"], dependencies=AUTH)
-async def prometheus_metrics():
+def prometheus_metrics():
     avg_ms = round(_LATENCY_SUM_MS / _LATENCY_COUNT, 2) if _LATENCY_COUNT else 0.0
     lines = ["# HELP ai_http_requests_total Total HTTP requests handled by AI service", "# TYPE ai_http_requests_total counter"]
     for key, count in sorted(_REQ_COUNTS.items()):

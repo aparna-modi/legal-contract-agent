@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { contractsApi } from "../api/client";
 import { AlertTriangleIcon, CheckCircleIcon, CheckIcon, CopyIcon, DownloadIcon, ShieldAlertIcon, ShieldCheckIcon } from "./Icons";
+import LegalDocumentPaper from "./LegalDocumentPaper";
 
 const CATEGORY_LABELS = {
   undefined_terminology: "Undefined Terminology",
@@ -275,7 +276,15 @@ export default function DraftHardeningPanel({
                       </ul>
                     </div>
                   )}
-                  <pre className="paper-manuscript" style={{ maxHeight: 420, overflow: "auto" }}>{hardenedResult.hardened_text}</pre>
+                  <LegalDocumentPaper
+                    title={hardenedResult.title || `${title} — Hardened Edition`}
+                    subtitle="Loophole-Sealed Execution Draft (Section 4a)"
+                    jurisdiction={jurisdiction}
+                    text={hardenedResult.hardened_text}
+                    kind="contract"
+                    compact
+                    showPrintButton
+                  />
                 </div>
               </section>
             )}
